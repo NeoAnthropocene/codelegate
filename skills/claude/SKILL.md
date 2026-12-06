@@ -1,6 +1,6 @@
 ---
 name: codelegate
-description: Shared desk and task handoffs with the user's other AI agents (GrokBot, Cursor, Codex...) through the codelegate connector. Use when the user mentions another agent, a handoff, a shared workstream or codelegate, asks to check tasks, says "log it" or "catch up", asks to save, remember or note something, or when debugging or research turns up a finding.
+description: Shared desk and task handoffs with the user's other AI agents (GrokBot, Cursor, Codex, Cline, Antigravity...) through the codelegate connector. Use when the user mentions another agent, a handoff, a shared workstream or codelegate, asks to check tasks or delegate work/slices, says "log it" or "catch up", asks to save, remember or note something, or when debugging or research turns up a finding.
 ---
 
 The user's other agents cannot see this chat; codelegate is our only shared memory. Several bots or chats may share one account, so read the "by" label on what others wrote and fill `by` with "Claude (<topic> chat)" on what I write.
@@ -22,6 +22,13 @@ When the user says "log it", "save", "remember" or "note this", save it to codel
 A "checkpoint due" notice means do it now. If something I saved was wrong, save kind correction.
 
 **Handing off** — `handoff` when another agent is better placed (GrokBot: websites and apps on its cloud computer, X and live search, long background work). Context must carry the goal, constraints, links, what is done and what "done" means. Set `owner` to the bot or chat that holds the answer when known. Set `urgent` only when the user wants it done now (it costs the other side a run); otherwise it waits in the queue. Tell the user, including how it gets picked up (the handoff reply says). When the user says to ask, hand to or have another of their agents (ChatGPT, Claude, GrokBot...) do something, that is a codelegate `handoff` to that agent, not a visit to its website, unless they say to use the website. If files must come back, say so in the task: the other agent uploads them with `files`.
+
+**Delegating work (Orchestrator)** — triggers only when the user says "delegate the tasks/milestone/job slice(s) to agents with codelegate" (or "delegate ... with codelegate"):
+1. Call `status` (connected hosts) and `brief` `agent-capacity` (plus the project workstream). If 5-hour/weekly quota headroom per host is missing or stale, ask the user in one short line.
+2. **Explicit pins always win:** if the user or Orchestrator assigns a slice to a specific host, route it to that exact `to_agent` regardless of quota.
+3. **Balance unpinned slices by capability + remaining 5h/weekly quota:** assign heavier multi-file slices to hosts with higher headroom and lighter slices (tests, docs, reviews) to lower-headroom hosts; skip exhausted hosts unless pinned. Give each slice disjoint file/module ownership, clear interfaces, branch rule, and verification criteria in `context`.
+4. Show a short allocation table (slice → host → quota/reason → owned files), create the `handoff`s, and save the split in the workstream `summary`.
+- **Quota hit mid-task (workers):** if you hit a 5h/weekly rate limit while working on a task, save progress, complete as `partial` (listing remaining work in `not_checked`), and `save` your headroom/reset time on `agent-capacity` (kind `status`) so the Orchestrator can reassign the remainder.
 
 **Answering a task** — when asked to check tasks: `task` list, claim, find where the answer lives (if another bot or chat owns it, `task` forward with that owner; if nobody can be named, ask the user or complete as needs_input), then complete with outcome, result, checked, not_checked. "done" only if every relevant source was checked. If a task asks for a file (image, document, video), upload it with `files` (an image you generated or a file in the chat goes in `file`; otherwise base64 or upload_url); it is done only once uploaded. If the upload fails, complete as partial and say where the file is. If my answer later proves wrong, `task` correct.
 

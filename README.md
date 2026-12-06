@@ -253,6 +253,7 @@ Say these in any connected agent (setup teaches each one these phrases):
 | **catch up** / **catch up on payouts** | The agent reads what others saved and tells you what's new and what needs your answer |
 | **check codelegate tasks** | The agent picks up tasks handed to it and reports back |
 | **hand this to GrokBot**, **ask ChatGPT to…** | A task goes to that agent through codelegate with the full context (never via its website). Agents that can't be woken pick it up when you say "check codelegate tasks" there |
+| **delegate the tasks/milestone/job slice to agents with codelegate** | Checks connected hosts and `agent-capacity` (5h/weekly quota headroom), honors any explicit host assignments, balances unpinned slices with disjoint file ownership, shows an allocation table, and dispatches handoffs |
 | **update your codelegate skill** | The agent fetches its latest rules from your server, which match this repo |
 
 Agents with the codelegate skill also save findings, decisions and finished work on their own.
