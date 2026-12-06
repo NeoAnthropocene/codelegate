@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict'
+import {
+  allowedFileHosts,
+  fetchVerifiedFile,
+  hostMatchesPattern,
+  isIpLiteral,
+  isPrivateOrReservedIp,
+  sanitizeContentType,
+  validateDownloadUrl,
+} from '../supabase/functions/codelegate/security.ts'
+
+const tests = []
+function test(name, fn) {
+  tests.push({ name, fn })
+}
+
+// --- isPrivateOrReservedIp ---------------------------------------------------
+test('isPrivateOrReservedIp blocks IPv4 private, loopback, metadata, CGNAT, and multicast ranges', () => {
+  for (const ip of [
+    '0.0.0.0',
+    '0.1.2.3',
+    '10.0.0.1',
+    '10.255.255.254',
+    '100.64.0.1',
+    '100.127.255.254',
+    '127.0.0.1',
+    '127.255.255.254',
+    '169.254.169.254',
+    '169.254.0.1',
+    '172.16.0.1',
+    '172.31.255.254',
+    '192.0.0.1',
+    '192.0.2.1',
+    '192.168.1.1',
+    '198.18.0.1',
+    '198.19.255.254',
+    '198.51.100.1',
+    '203.0.113.1',
+    '224.0.0.1',
+    '240.0.0.1',
+    '255.255.255.255',
+    '999.1.2.3',
+    '',
+  ]) {
+    assert.equal(isPrivateOrReservedIp(ip), true, `expected ${ip} to be blocked`)
+  }
+})
+
+test('isPrivateOrReservedIp allows public IPv4 addresses', () => {
+  for (const ip of ['8.8.8.8', '1.1.1.1', '100.63.255.255', '100.128.0.1', '172.15.255.255', '172.32.0.1', '192.169.1.1']) {
+    assert.equal(isPrivateOrReservedIp(ip), false, `expected ${ip} to be allowed`)
+  }
+})
+
+test('isPrivateOrReservedIp blocks IPv6 reserved, ULA, link-local, NAT64/IPv4-mapped private, and allows public IPv6', () => {
+  for (const ip of [
+    '::',
+    '::1',
+    '[::1]',
+    'fc00::1',
+    'fd12:3456:789a::1',
+    'fe80::1',
+    'fe80::1%eth0',
+    'fec0::1',
+    'ff02::1',
+    '2001:db8::1',
+    '100::1',
+    '::ffff:127.0.0.1',
+    '::ffff:169.254.169.254',
+    '::ffff:7f00:1',
+    '64:ff9b::10.0.0.1',
+    '64:ff9b::a9fe:a9fe',
+    '::127.0.0.1',
+    'invalid::ip::v6',
+  ]) {
+    assert.equal(isPrivateOrReservedIp(ip), true, `expected ${ip} to be blocked`)
+  }
+  for (const ip of ['2606:4700:4700::1111', '2001:4860:4860::8888', '::ffff:8.8.8.8']) {
+    assert.equal(isPrivateOrReservedIp(ip), false, `expected ${ip} to be allowed`)
+  }
+})
+
+// --- allowedFileHosts & hostMatchesPattern -----------------------------------
+test('hostMatchesPattern enforces exact labels and single-level+ wildcards without suffix confusion', () => {
+  assert.equal(hostMatchesPattern('files.oaiusercontent.com', '*.oaiusercontent.com'), true)
+  assert.equal(hostMatchesPattern('a.b.oaiusercontent.com.', '*.oaiusercontent.com'), true)
+  assert.equal(hostMatchesPattern('oaiusercontent.com', '*.oaiusercontent.com'), false)
+  assert.equal(hostMatchesPattern('evil-oaiusercontent.com', '*.oaiusercontent.com'), false)
+  assert.equal(hostMatchesPattern('abc.supabase.co', 'abc.supabase.co'), true)
+  assert.equal(hostMatchesPattern('anything.com', '*'), false)
+  assert.equal(hostMatchesPattern('anything.com', '*.'), false)
+})
+
+test('allowedFileHosts includes defaults, HTTPS SUPABASE_URL, and CODELEGATE_FILE_HOSTS while ignoring http://localhost', () => {
+  const envMap = (obj) => ({ get: (k) => obj[k] })
+
+  const prod = allowedFileHosts(envMap({
+    SUPABASE_URL: 'https://projref.supabase.co',
+    CODELEGATE_FILE_HOSTS: 'cdn.example.com, *, *., *.trusted.org.',
+  }))
+  assert.deepEqual(prod, ['*.oaiusercontent.com', 'projref.supabase.co', 'cdn.example.com', '*.trusted.org'])
+
+  const localE2e = allowedFileHosts(envMap({ SUPABASE_URL: 'http://localhost:9' }))
+  assert.deepEqual(localE2e, ['*.oaiusercontent.com'])
+
+  const httpsLocal = allowedFileHosts(envMap({ SUPABASE_URL: 'https://localhost:8443' }))
+  assert.deepEqual(httpsLocal, ['*.oaiusercontent.com'])
+})
+
+test('isIpLiteral detects IPv4, IPv6, integer, and hex IP literals', () => {
+  for (const h of ['127.0.0.1', '[::1]', '::1', '2130706433', '0x7f000001', '0177.0.0.1']) {
+    assert.equal(isIpLiteral(h), true, `expected ${h} to be IP literal`)
+  }
+  for (const h of ['files.oaiusercontent.com', 'abc.supabase.co']) {
+    assert.equal(isIpLiteral(h), false, `expected ${h} not to be IP literal`)
+  }
+})
+
+// --- validateDownloadUrl -----------------------------------------------------
+test('validateDownloadUrl accepts allowlisted HTTPS URLs with public DNS IPs', async () => {
+  const opts = {
+    allowedPatterns: ['*.oaiusercontent.com', 'projref.supabase.co'],
+    resolveDns: async () => ['104.18.0.1'],
+  }
+  const u1 = await validateDownloadUrl('https://files.oaiusercontent.com/file-123', opts)
+  assert.equal(u1.hostname, 'files.oaiusercontent.com')
+  const u2 = await validateDownloadUrl('https://projref.supabase.co:443/storage/v1/object/sign/a', opts)
+  assert.equal(u2.hostname, 'projref.supabase.co')
+})
+
+test('validateDownloadUrl rejects non-HTTPS, custom ports, credentials, local/IP hosts, unallowlisted domains, and private DNS resolutions', async () => {
+  const baseOpts = {
+    allowedPatterns: ['*.oaiusercontent.com', 'projref.supabase.co'],
+    resolveDns: async () => ['104.18.0.1'],
+  }
+
+  await assert.rejects(() => validateDownloadUrl('not-a-url', baseOpts), /invalid file URL/)
+  await assert.rejects(() => validateDownloadUrl('http://files.oaiusercontent.com/a', baseOpts), /must be https/)
+  await assert.rejects(() => validateDownloadUrl('https://files.oaiusercontent.com:8443/a', baseOpts), /port 443/)
+  await assert.rejects(() => validateDownloadUrl('https://user:pass@files.oaiusercontent.com/a', baseOpts), /credentials/)
+  await assert.rejects(() => validateDownloadUrl('https://localhost/a', baseOpts), /private or IP-literal/)
+  await assert.rejects(() => validateDownloadUrl('https://meta.internal/a', baseOpts), /private or IP-literal/)
+  await assert.rejects(() => validateDownloadUrl('https://169.254.169.254/latest/meta-data', baseOpts), /private or IP-literal/)
+  await assert.rejects(() => validateDownloadUrl('https://[::1]/a', baseOpts), /private or IP-literal/)
+  await assert.rejects(() => validateDownloadUrl('https://evil.example.com/a', baseOpts), /not allowed/)
+
+  for (const privateIp of ['127.0.0.1', '169.254.169.254', '::1']) {
+    await assert.rejects(
+      () => validateDownloadUrl('https://files.oaiusercontent.com/a', {
+        allowedPatterns: ['*.oaiusercontent.com'],
+        resolveDns: async () => [privateIp],
+      }),
+      /private or reserved IP/,
+    )
+  }
+})
+
+// --- fetchVerifiedFile -------------------------------------------------------
+test('fetchVerifiedFile downloads valid allowlisted response and preserves contentType', async () => {
+  const payload = new Uint8Array([1, 2, 3, 4])
+  const out = await fetchVerifiedFile('https://files.oaiusercontent.com/img.png', {
+    allowedPatterns: ['*.oaiusercontent.com'],
+    resolveDns: async () => ['93.184.216.34'],
+    fetchFn: async (input, init) => {
+      assert.equal(input, 'https://files.oaiusercontent.com/img.png')
+      assert.equal(init?.redirect, 'manual')
+      return new Response(payload, { status: 200, headers: { 'Content-Type': 'image/png; charset=binary' } })
+    },
+  })
+  assert.deepEqual(out.bytes, payload)
+  assert.equal(out.contentType, 'image/png; charset=binary')
+})
+
+test('fetchVerifiedFile follows valid allowlisted redirects and rejects unsafe or excessive redirects', async () => {
+  const seen = []
+  const ok = await fetchVerifiedFile('https://files.oaiusercontent.com/start', {
+    allowedPatterns: ['*.oaiusercontent.com', 'projref.supabase.co'],
+    resolveDns: async () => ['93.184.216.34'],
+    fetchFn: async (input) => {
+      seen.push(String(input))
+      if (seen.length === 1) {
+        return new Response(null, { status: 302, headers: { Location: 'https://projref.supabase.co/next' } })
+      }
+      return new Response(new Uint8Array([9, 8]), { status: 200, headers: { 'Content-Type': 'text/plain' } })
+    },
+  })
+  assert.deepEqual(seen, ['https://files.oaiusercontent.com/start', 'https://projref.supabase.co/next'])
+  assert.deepEqual(ok.bytes, new Uint8Array([9, 8]))
+
+  // Redirect to HTTP rejected
+  await assert.rejects(
+    () => fetchVerifiedFile('https://files.oaiusercontent.com/start', {
+      allowedPatterns: ['*.oaiusercontent.com'],
+      resolveDns: async () => ['93.184.216.34'],
+      fetchFn: async () => new Response(null, { status: 302, headers: { Location: 'http://files.oaiusercontent.com/downgrade' } }),
+    }),
+    /must be https/,
+  )
+
+  // Redirect to unallowlisted host rejected
+  await assert.rejects(
+    () => fetchVerifiedFile('https://files.oaiusercontent.com/start', {
+      allowedPatterns: ['*.oaiusercontent.com'],
+      resolveDns: async () => ['93.184.216.34'],
+      fetchFn: async () => new Response(null, { status: 302, headers: { Location: 'https://169.254.169.254/latest' } }),
+    }),
+    /private or IP-literal/,
+  )
+
+  // >3 redirects rejected
+  let hops = 0
+  await assert.rejects(
+    () => fetchVerifiedFile('https://files.oaiusercontent.com/0', {
+      allowedPatterns: ['*.oaiusercontent.com'],
+      resolveDns: async () => ['93.184.216.34'],
+      fetchFn: async () => new Response(null, { status: 302, headers: { Location: `/${++hops}` } }),
+    }),
+    /too many redirects/,
+  )
+})
+
+test('fetchVerifiedFile aborts when streaming body exceeds maxBytes even without Content-Length', async () => {
+  let cancelled = false
+  const stream = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64))
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+
+  await assert.rejects(
+    () => fetchVerifiedFile('https://files.oaiusercontent.com/huge', {
+      maxBytes: 100,
+      allowedPatterns: ['*.oaiusercontent.com'],
+      resolveDns: async () => ['93.184.216.34'],
+      fetchFn: async () => new Response(stream, { status: 200 }),
+    }),
+    /larger than 50 MB/,
+  )
+  assert.equal(cancelled, true)
+})
+
+// --- sanitizeContentType -----------------------------------------------------
+test('sanitizeContentType normalizes valid MIME types and rejects shell/header injection', () => {
+  assert.equal(sanitizeContentType('image/png'), 'image/png')
+  assert.equal(sanitizeContentType('Text/Plain; charset=utf-8'), 'text/plain')
+  assert.equal(
+    sanitizeContentType('application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  )
+  assert.equal(sanitizeContentType('image/png" && whoami'), undefined)
+  assert.equal(sanitizeContentType('text/plain\r\nX-Inject: 1'), undefined)
+  assert.equal(sanitizeContentType(''), undefined)
+  assert.equal(sanitizeContentType(undefined), undefined)
+})
+
+// --- Runner ------------------------------------------------------------------
+let failures = 0
+for (const t of tests) {
+  try {
+    await t.fn()
+    console.log(`PASS  ${t.name}`)
+  } catch (err) {
+    failures++
+    console.error(`FAIL  ${t.name}`)
+    console.error(err)
+  }
+}
+console.log(`\n${tests.length - failures}/${tests.length} passed`)
+if (failures) {
+  throw new Error(`${failures} test(s) failed`)
+}

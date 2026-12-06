@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { decodeBase64 } from '@std/encoding/base64'
 import { type Me, sql } from './db.ts'
+import { fetchVerifiedFile, sanitizeContentType } from './security.ts'
 import { bucket, safeName } from './storage.ts'
 import { SKILLS } from './skills.ts'
 
@@ -26,7 +27,7 @@ const ENTRY_PREVIEW = 400
 // Bump SERVER_VERSION on every release. Bump SCHEMA_VERSION (and codelegate.schema_version() in the
 // database file) when the server needs something new in the database; until the database file is run
 // again, every reply carries a notice saying so, and nothing else changes.
-export const SERVER_VERSION = '1.4.0'
+export const SERVER_VERSION = '1.4.1'
 const SCHEMA_VERSION = 2
 let dbSchema = 0
 async function schemaBehind(): Promise<boolean> {
@@ -572,7 +573,12 @@ export function registerTools(server: McpServer, me: Me) {
       const filename = a.filename ?? a.file?.file_name
       if (!filename) return fail('filename is required.')
       a.filename = filename
-      a.content_type ??= a.file?.mime_type
+      if (a.content_type !== undefined) {
+        const cleanCt = sanitizeContentType(a.content_type)
+        if (!cleanCt) return fail('Invalid content_type.')
+        a.content_type = cleanCt
+      }
+      a.content_type ??= sanitizeContentType(a.file?.mime_type)
       const ws = await ensureWs(a.workstream, undefined, me)
       const path = `${ws.slug}/${crypto.randomUUID()}-${safeName(a.filename)}`
       const f = await sql<{ id: string }[]>`
@@ -594,15 +600,12 @@ export function registerTools(server: McpServer, me: Me) {
       }
       let bytes: Uint8Array
       if (a.file) {
-        // A file handed over by the client (ChatGPT): fetch it from its short-lived https link.
+        // A file handed over by the client (ChatGPT): fetch it from its short-lived https link
+        // with host allowlist, redirect validation, private-IP blocking, and streaming 50 MB cap.
         try {
-          if (!a.file.download_url.startsWith('https://')) throw new Error('the file link must be https')
-          const res = await fetch(a.file.download_url, { signal: AbortSignal.timeout(30000) })
-          if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          if (Number(res.headers.get('content-length') ?? 0) > 50 * 1024 * 1024) throw new Error('larger than 50 MB')
-          bytes = new Uint8Array(await res.arrayBuffer())
-          if (bytes.length > 50 * 1024 * 1024) throw new Error('larger than 50 MB')
-          a.content_type ??= res.headers.get('content-type') ?? undefined
+          const fetched = await fetchVerifiedFile(a.file.download_url)
+          bytes = fetched.bytes
+          a.content_type ??= sanitizeContentType(fetched.contentType)
         } catch (e) {
           await sql`delete from codelegate.files where id = ${f[0].id}`
           return fail(`Could not fetch the file: ${(e as Error).message}`)
@@ -694,7 +697,10 @@ export function registerTools(server: McpServer, me: Me) {
           const ws = await findWs(a.workstream)
           if (!ws) return fail('No such workstream.')
           const paths = await sql<{ path: string }[]>`select path from codelegate.files where workstream_id = ${ws.id}`
-          if (paths.length) await bucket().remove(paths.map((p) => p.path))
+          if (paths.length) {
+            const { error } = await bucket().remove(paths.map((p) => p.path))
+            if (error) return fail(`Could not remove storage files: ${error.message}`)
+          }
           await sql`delete from codelegate.workstreams where id = ${ws.id}`
           return ok(`Deleted ${a.workstream} with ${paths.length} file(s).`)
         }
