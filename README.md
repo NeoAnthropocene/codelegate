@@ -328,4 +328,6 @@ SETUP.md               the setup playbook your AI assistant follows
 TROUBLESHOOTING.md     symptoms, causes, fixes
 ```
 
+Hardened branch co-developed and maintained by [@NeoAnthropocene](https://github.com/NeoAnthropocene), based on [aproli90/codelegate](https://github.com/aproli90/codelegate).
+
 MIT licensed.
