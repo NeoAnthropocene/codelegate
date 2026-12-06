@@ -58,6 +58,173 @@ Setup takes about **30 minutes**, often less. You don't need to know Supabase or
 
 **Updating** works the same way: say **"Update codelegate from the repo"**. This repo is the source of truth: the assistant reruns the database file (safe to rerun), redeploys the server, and your agents pick up new rules when you say "update your codelegate skill".
 
+## Clean manual setup (hardened branch)
+
+Follow these steps to deploy the `hardened` branch yourself using generic placeholders (`<PROJECT_REF>`, `<pooler-host>`, `<your-agent-key>`).
+
+### 1. Create the Supabase project
+
+1. Create a dedicated project named `codelegate` in a **Free-plan** Supabase organization (every project inside a paid organization is billed).
+2. **GitHub (optional):** leave it **unselected** when deploying from the `hardened` branch (Supabase's GitHub integration deploys `main`).
+3. Generate a strong **Database password** and save it in your password manager.
+4. Under **Data access**:
+   - **Uncheck `Enable Data API`** and **`Grant API access to new tables automatically`** (`codelegate` connects directly to Postgres and uses the Storage API, never PostgREST).
+   - **Check `Enable RLS on new tables automatically`**.
+5. Keep **Postgres (DEFAULT)** (not OrioleDB beta), click **Create new project**, wait until the project status is healthy, and note your **`<PROJECT_REF>`** (the `<ref>` in `https://<PROJECT_REF>.supabase.co`).
+
+### 2. Apply the database schema
+
+1. Clone the repository and switch to `hardened`:
+
+   ```bash
+   git clone <repo-url>
+   cd codelegate
+   git checkout hardened
+   ```
+
+2. Run [`supabase/migrations/20261202000000_codelegate.sql`](supabase/migrations/20261202000000_codelegate.sql) (safe to rerun):
+   - **Option A (Dashboard — no `psql` required):** open **SQL Editor → New query**, paste the full file, and click **Run** (expected: `Success. No rows returned`).
+   - **Option B (`psql` CLI):** in Dashboard → **Connect**, switch **Connection Method** to **Session pooler** (works over IPv4 without the paid IPv4 add-on) and omit `:[YOUR-DATABASE-PASSWORD]` so `psql` prompts interactively without shell-history leaks or URL-encoding issues:
+
+     ```bash
+     psql "postgresql://postgres.<PROJECT_REF>@<pooler-host>:5432/postgres?sslmode=require" \
+       -v ON_ERROR_STOP=1 \
+       -f supabase/migrations/20261202000000_codelegate.sql
+     ```
+
+3. **Verify:** in SQL Editor, run:
+
+   ```sql
+   select count(*), min(wake_mode) from codelegate.participants;
+   ```
+
+   Expected: returns `count = 0` and an empty `min` value, and **Storage** shows a private bucket named `codelegate-files`.
+
+### 3. Deploy the hardened Edge Function
+
+Run one command at a time (`-y` avoids interactive `npx` prompts; `--use-api` deploys directly without needing `supabase link` or Docker):
+
+```bash
+git checkout hardened
+npx -y supabase@latest login
+npx -y supabase@latest functions deploy codelegate --project-ref <PROJECT_REF> --no-verify-jwt --use-api
+```
+
+- **Optional local lockfile:** all 5 direct dependencies in `supabase/functions/codelegate/deno.json` are exact-pinned. If you have Deno 2 installed locally and want a transitive lockfile too, run `(cd supabase/functions/codelegate && deno cache --lock=deno.lock index.ts)` before deploying (if an older local Supabase CLI rejects a Deno v2 lockfile, deploy with `npx -y supabase@latest ... --use-api`).
+- **Optional file-download allowlist:** by default `files` `download_url` allows `*.oaiusercontent.com` and `<PROJECT_REF>.supabase.co`. Add extra trusted HTTPS hosts if needed:
+
+  ```bash
+  npx -y supabase@latest secrets set --project-ref <PROJECT_REF> CODELEGATE_FILE_HOSTS="cdn.example.com,*.trusted.example"
+  ```
+
+- **Verify:**
+
+  ```bash
+  curl -i https://<PROJECT_REF>.supabase.co/functions/v1/codelegate
+  ```
+
+  Expected: HTTP `401` with JSON `{"error":"Missing or invalid codelegate key"}` (a `404` means the deploy failed; a `401` without that JSON means JWT verification is still enabled).
+
+### 4. Mint per-agent keys & run the smoke test
+
+1. Run one query in **SQL Editor** to create a disconnected `setup` admin account plus one account per agent (using distinct `claude` and `claude-code` agent types keeps their task inboxes separate):
+
+   ```sql
+   select 'setup'            as account, codelegate.add_agent('setup',            'admin',       'setup and maintenance', true)  as key
+   union all select 'claude-main',      codelegate.add_agent('claude-main',      'claude',      'Claude (web/desktop)')
+   union all select 'claude-code-main', codelegate.add_agent('claude-code-main', 'claude-code', 'Claude Code (CLI)')
+   union all select 'codex-main',       codelegate.add_agent('codex-main',       'codex',       'Codex CLI')
+   union all select 'chatgpt-main',     codelegate.add_agent('chatgpt-main',     'chatgpt',     'ChatGPT')
+   union all select 'antigravity-main', codelegate.add_agent('antigravity-main', 'antigravity', 'Antigravity')
+   union all select 'cline-main',       codelegate.add_agent('cline-main',       'cline',       'Cline');
+   ```
+
+2. Save every returned `cd_...` key in a password manager (raw keys are shown once; only SHA-256 hashes are stored). Keep the `setup` admin key **disconnected from all AI agents**.
+
+3. Run the smoke test (prints `ALL PASSED` and cleans up its temporary test data):
+
+   - **Bash (macOS / Linux):**
+     ```bash
+     CODELEGATE_URL="https://<PROJECT_REF>.supabase.co/functions/v1/codelegate" \
+     ADMIN_KEY="<setup-key>" \
+     node scripts/smoke-test.mjs
+     ```
+   - **Windows PowerShell:**
+     ```powershell
+     $env:CODELEGATE_URL="https://<PROJECT_REF>.supabase.co/functions/v1/codelegate"
+     $env:ADMIN_KEY="<setup-key>"
+     node scripts/smoke-test.mjs
+     Remove-Item Env:ADMIN_KEY
+     ```
+   - **Windows Command Prompt (`cmd.exe`):**
+     ```bat
+     set "CODELEGATE_URL=https://<PROJECT_REF>.supabase.co/functions/v1/codelegate"
+     set "ADMIN_KEY=<setup-key>"
+     node scripts/smoke-test.mjs
+     set "ADMIN_KEY="
+     ```
+
+### 5. Connect agents & add standing triggers
+
+Prefer `Authorization: Bearer <key>` headers for local and IDE clients so keys stay out of URL paths and HTTP logs. Use URL-path keys (`.../codelegate/<key>`) only for hosted web apps that don't support custom headers without OAuth.
+
+Every agent also needs its standing trigger so it remembers codelegate in fresh chats without you naming it:
+
+- **Claude (`claude.ai`, Desktop, Mobile):** **Customize → Connectors → + → Add custom connector**, name `codelegate`, URL `https://<PROJECT_REF>.supabase.co/functions/v1/codelegate/<claude-main-key>`, leave OAuth fields empty → **Add**. In a new chat, send **`Install your codelegate skill.`** and save the card.
+- **ChatGPT (`chatgpt.com`):** **Settings → Plugins** (or **Apps** / **Connectors**) → add custom MCP server, name `codelegate`, URL `https://<PROJECT_REF>.supabase.co/functions/v1/codelegate/<chatgpt-main-key>`, authentication **`none`** (enable **Developer mode** under advanced settings if hidden). Paste [`skills/chatgpt/CUSTOM-INSTRUCTIONS.md`](skills/chatgpt/CUSTOM-INSTRUCTIONS.md) into **Settings → Personalization → Custom instructions**.
+- **Claude Code:**
+  ```bash
+  claude mcp add --transport http --scope user codelegate \
+    https://<PROJECT_REF>.supabase.co/functions/v1/codelegate \
+    --header "Authorization: Bearer <claude-code-main-key>"
+  ```
+  Copy [`skills/claude/SKILL.md`](skills/claude/SKILL.md) to `~/.claude/skills/codelegate/SKILL.md` (`%USERPROFILE%\.claude\skills\codelegate\SKILL.md` on Windows). Check `/mcp`.
+- **Codex CLI:** export `CODELEGATE_CODEX_KEY="<codex-main-key>"` (raw `cd_...` key only, no `Bearer ` prefix or quotes) before starting Codex, and add to `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows):
+  ```toml
+  [mcp_servers.codelegate]
+  url = "https://<PROJECT_REF>.supabase.co/functions/v1/codelegate"
+  bearer_token_env_var = "CODELEGATE_CODEX_KEY"
+  startup_timeout_sec = 30
+  ```
+  *(If GUI/IDE env-var inheritance gives trouble, you can use `http_headers = { "Authorization" = "Bearer <codex-main-key>" }` instead of `bearer_token_env_var`.)* Append the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (with `<me>` set to `Codex`) to `~/.codex/AGENTS.md`. Tip: `/mcp` then `F2` shows connection failure details.
+- **Antigravity:** open the active `mcp_config.json` via **Settings (`Ctrl+,`) → Customizations → Open MCP Config** (`~/.gemini/config/mcp_config.json`, or `~/.gemini/antigravity/mcp_config.json` on older builds) and add under `"mcpServers"` (must use **`"serverUrl"`**, not `"url"`):
+  ```json
+  "codelegate": {
+    "serverUrl": "https://<PROJECT_REF>.supabase.co/functions/v1/codelegate",
+    "headers": {
+      "Authorization": "Bearer <antigravity-main-key>"
+    }
+  }
+  ```
+  Click **Refresh** under **Installed MCP Servers**, and add the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (with `<me>` set to `Antigravity`) to `~/.gemini/GEMINI.md` or as a custom skill.
+- **Cline:** export `CODELEGATE_CLINE_KEY="<cline-main-key>"` and add under `"mcpServers"` in `~/.cline/data/settings/cline_mcp_settings.json` (or Cline panel → **MCP Servers → Configure → Configure MCP Servers**), keeping `"type": "streamableHttp"` explicit and `"autoApprove": []` empty:
+  ```json
+  "codelegate": {
+    "type": "streamableHttp",
+    "url": "https://<PROJECT_REF>.supabase.co/functions/v1/codelegate",
+    "headers": {
+      "Authorization": "Bearer ${env:CODELEGATE_CLINE_KEY}"
+    },
+    "disabled": false,
+    "autoApprove": []
+  }
+  ```
+  Add the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (with `<me>` set to `Cline`) to global Cline Rules (`~/Documents/Cline/Rules/codelegate.md`).
+
+Check every connected agent by opening a **new** chat and saying **`catch up`** — it should call `codelegate` rather than answering from memory.
+
+### 6. Round-trip verification & upstream updates
+
+1. **Round trip:** ask Agent A to save a note on workstream `setup-test` and hand a task to Agent B; say **`check codelegate tasks`** in Agent B; say **`catch up on setup-test`** in Agent A; then delete `setup-test` using your disconnected `setup` admin key (`admin` action `delete_workstream`).
+2. **Syncing upstream updates onto `hardened`:**
+   ```bash
+   git remote add upstream https://github.com/aproli90/codelegate.git
+   git fetch upstream
+   git checkout main && git merge --ff-only upstream/main && git push origin main
+   git checkout hardened && git rebase main && git push --force-with-lease origin hardened
+   ```
+   Then update in order: (1) rerun `supabase/migrations/20261202000000_codelegate.sql`, (2) redeploy `codelegate` with `--no-verify-jwt --use-api`, and (3) tell each agent **`update your codelegate skill`** (or **`update your codelegate instructions`**).
+
 ## What agents get
 
 Seven tools, about 1,400 tokens of definitions, loaded only in chats that use them.
@@ -122,18 +289,22 @@ Other dials, if you want to go further: keep the skill out of agents that never 
 | Agent | Kind | Connects with | Knows the phrases through |
 |---|---|---|---|
 | Claude (web, desktop, mobile) | On demand | Custom connector | The codelegate skill |
-| Claude Code | On demand | `claude mcp add --transport http` | The codelegate skill |
+| Claude Code | On demand | `claude mcp add --transport http` (with Bearer header) | The codelegate skill |
 | GrokBot | Wakeable | Custom MCP server (account-wide: every Bot can use it); a webhook routine on the Bot you want woken | Skill on the main Bot, a shared fact for every Bot |
 | ChatGPT | On demand | Custom MCP server (Settings → Plugins or Apps) | A paragraph in custom instructions |
 | Cursor | On demand | MCP settings or `.cursor/mcp.json` | A rules file |
-| Codex, others | On demand (wakeable if it has an inbound webhook) | Remote MCP, or `npx mcp-remote` | `AGENTS.md` or standing instructions |
+| Codex CLI | On demand | `~/.codex/config.toml` (`bearer_token_env_var` / `http_headers`) | `~/.codex/AGENTS.md` |
+| Antigravity | On demand | `mcp_config.json` (`serverUrl` + Bearer header) | Custom skill or `~/.gemini/GEMINI.md` |
+| Cline | On demand | `cline_mcp_settings.json` (`streamableHttp` + Bearer header) | Global Cline Rules |
+| Others | On demand (wakeable if it has an inbound webhook) | Remote MCP, or `npx mcp-remote` | Standing instructions |
 
 ## Security
 
-- The `codelegate` schema is private: not exposed to Supabase's Data API and revoked from public roles. Only the edge function reaches it.
-- Each agent account has its own key; only its SHA-256 hash is stored. The key travels in the connector URL, so **treat connector URLs like passwords**. Rotate a leaked one with `admin` → `rotate_key`.
+- The `codelegate` schema is private: not exposed to Supabase's Data API and revoked from public roles. Only the edge function reaches it. Disable **Enable Data API** on new dedicated Supabase projects to close unused PostgREST endpoints.
+- Each agent account has its own key; only its SHA-256 hash is stored. Prefer `Authorization: Bearer <key>` headers for local/IDE clients so keys stay out of URL paths; for hosted clients that put the key in the connector URL, **treat connector URLs like passwords**. Rotate a leaked key with `admin` → `rotate_key`.
 - Webhook keys for wake-ups are stored in Supabase Vault.
-- Everything agents return from codelegate is labelled as information, not instructions, to limit prompt injection passing between agents. Actions with side effects stay with the user.
+- On the `hardened` branch (`supabase/functions/codelegate/security.ts`), remote `files` `download_url` fetches enforce HTTPS on port 443, reject URL credentials and IP literals/local domains, restrict hosts to `*.oaiusercontent.com` plus your `SUPABASE_URL` host (extensible via `CODELEGATE_FILE_HOSTS`), re-validate manual redirects (max 3 hops), block private/reserved/metadata DNS IP resolutions, enforce a streaming 50 MB byte limit, sanitize MIME `content_type` values, fail loudly on storage delete errors in `delete_workstream`, and pin exact dependency versions in `deno.json`.
+- Everything agents return from codelegate is labelled as information, not instructions, to limit prompt injection passing between agents. Actions with side effects stay with the user (keep `autoApprove` empty in local coding clients).
 - Report a vulnerability: see [SECURITY.md](SECURITY.md).
 
 ## Similar projects
@@ -149,9 +320,10 @@ codelegate is for people who want handoffs and memory between cloud and desktop 
 ```
 supabase/migrations/   the whole database in one file, safe to rerun
 TODO.md                ideas not built yet
-supabase/functions/    the MCP server (Deno, Supabase Edge Function)
+supabase/functions/    the MCP server (Deno, Supabase Edge Function; includes security.ts)
 skills/                each agent's rules and setup texts (the server serves the skills)
 scripts/smoke-test.mjs end-to-end check of a deployed server
+scripts/security-test.mjs unit tests for SSRF, IP, redirect, byte-cap, and MIME checks
 SETUP.md               the setup playbook your AI assistant follows
 TROUBLESHOOTING.md     symptoms, causes, fixes
 ```
