@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { decodeBase64 } from '@std/encoding/base64'
 import { type Me, sql } from './db.ts'
-import { fetchVerifiedFile, sanitizeContentType } from './security.ts'
+import { postVerifiedWebhook, fetchVerifiedFile, sanitizeContentType, validateWebhookUrl } from './security.ts'
 import { bucket, safeName } from './storage.ts'
 import { SKILLS } from './skills.ts'
 
@@ -27,8 +27,8 @@ const ENTRY_PREVIEW = 400
 // Bump SERVER_VERSION on every release. Bump SCHEMA_VERSION (and codelegate.schema_version() in the
 // database file) when the server needs something new in the database; until the database file is run
 // again, every reply carries a notice saying so, and nothing else changes.
-export const SERVER_VERSION = '1.5.0'
-const SCHEMA_VERSION = 2
+export const SERVER_VERSION = '1.6.0'
+const SCHEMA_VERSION = 3
 let dbSchema = 0
 async function schemaBehind(): Promise<boolean> {
   if (dbSchema >= SCHEMA_VERSION) return false
@@ -127,12 +127,7 @@ async function wakeFor(handoffId: string, toAgent: string, toAccount: string | n
   for (const b of bots) {
     const t = await sql<{ url: string; key: string }[]>`select url, key from codelegate.wake_target(${b.id})`
     try {
-      const res = await fetch(t[0].url, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${t[0].key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, bot: b.name }),
-        signal: AbortSignal.timeout(8000),
-      })
+      const res = await postVerifiedWebhook(t[0].url, t[0].key, { ...payload, bot: b.name }, { timeoutMs: 8000 })
       out.push(res.ok ? `woke ${b.account}/${b.name}${via}` : `${b.account}/${b.name}${via}: HTTP ${res.status}`)
     } catch (e) {
       out.push(`${b.account}/${b.name}${via}: ${(e as Error).message}`.slice(0, 200))
@@ -141,6 +136,15 @@ async function wakeFor(handoffId: string, toAgent: string, toAccount: string | n
   const status = out.join('; ')
   await sql`update codelegate.handoffs set wake_status = ${status} where id = ${handoffId}`
   return status
+}
+
+const WRITE_RPM = Math.max(1, Number(Deno.env.get('CODELEGATE_WRITE_RPM') ?? '60') || 60)
+const UPLOAD_RPM = Math.max(1, Number(Deno.env.get('CODELEGATE_UPLOAD_RPM') ?? '20') || 20)
+async function allowRate(participantId: string, bucketName: 'write' | 'upload'): Promise<boolean> {
+  if (await schemaBehind()) return true
+  const limit = bucketName === 'upload' ? UPLOAD_RPM : WRITE_RPM
+  const r = await sql<{ ok: boolean }[]>`select codelegate.check_rate(${participantId}, ${bucketName}, ${limit}, 60) as ok`
+  return r[0]?.ok ?? true
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +318,7 @@ export function registerTools(server: McpServer, me: Me) {
       }),
     },
     async ({ workstream, kind, text, by, title }) => {
+      if (!(await allowRate(me.id, 'write'))) return fail('Rate limit exceeded: too many writes. Try again in a minute.')
       const ws = await ensureWs(workstream, title, me)
       if (kind === 'summary') {
         if (text.length > 6000) return fail('A summary is at most 6000 characters; keep it under ~400 words.')
@@ -349,6 +354,7 @@ export function registerTools(server: McpServer, me: Me) {
       }),
     },
     async ({ workstream, to_agent, task, context, owner, to_account, urgent, by }) => {
+      if (!(await allowRate(me.id, 'write'))) return fail('Rate limit exceeded: too many writes. Try again in a minute.')
       let target: string | null = null
       if (to_account) {
         const p = await sql<{ id: string; agent: string }[]>`select id, agent from codelegate.participants where name = ${to_account} and active`
@@ -428,6 +434,7 @@ export function registerTools(server: McpServer, me: Me) {
           (r.correction ? `\n  CORRECTION: ${r.correction}` : '')
         )].join('\n'))
       }
+      if (!(await allowRate(me.id, 'write'))) return fail('Rate limit exceeded: too many writes. Try again in a minute.')
       if (!a.id) return fail('id is required.')
       if (a.action === 'claim') {
         const r = await sql<{ task: string; context: string; slug: string; from_name: string; owner: string | null; workstream_id: string }[]>`
@@ -556,7 +563,15 @@ export function registerTools(server: McpServer, me: Me) {
         return ok(`${f[0].filename} (link valid ${a.minutes} min):\n${data.signedUrl}`)
       }
       if (!a.workstream) return fail('workstream is required.')
+      const cleanupOrphanFiles = () =>
+        sql`
+          delete from codelegate.files f
+           where f.created_at < now() - interval '3 hours'
+             and not exists (
+               select 1 from storage.objects o where o.bucket_id = 'codelegate-files' and o.name = f.path
+             )`
       if (a.action === 'list') {
+        await cleanupOrphanFiles()
         const rows = await sql<{ id: string; filename: string; note: string | null; name: string; size: number | null; arrived: boolean; created_at: Date }[]>`
           select f.id, f.filename, f.note, p.name, (o.metadata->>'size')::bigint as size, o.id is not null as arrived, f.created_at
             from codelegate.files f join codelegate.workstreams w on w.id = f.workstream_id
@@ -570,6 +585,8 @@ export function registerTools(server: McpServer, me: Me) {
       if (a.action === 'upload_url' && me.agent === 'chatgpt') {
         return fail('ChatGPT cannot reach an upload link from its sandbox. Call files with action upload and put the image or file itself in file (ChatGPT attaches it).')
       }
+      if (!(await allowRate(me.id, 'upload'))) return fail('Rate limit exceeded: too many uploads. Try again in a minute.')
+      await cleanupOrphanFiles()
       const filename = a.filename ?? a.file?.file_name
       if (!filename) return fail('filename is required.')
       a.filename = filename
@@ -635,10 +652,22 @@ export function registerTools(server: McpServer, me: Me) {
     'admin',
     {
       description:
-        'Setup and maintenance (admin key only). add_agent returns a new connector URL (shown once). rotate_key, deactivate, list, ' +
-        'set_wake / remove_wake (a bot\'s wake-up webhook; key stored in Vault), set_mode (never | urgent | always), delete_workstream (with its files).',
+        'Setup and maintenance (admin key only). add_agent, rotate_key, deactivate, list, set_wake / remove_wake, ' +
+        'set_mode (never | urgent | always), set_header_only, summary_history, restore_summary, delete_workstream.',
       inputSchema: z.object({
-        action: z.enum(['add_agent', 'rotate_key', 'deactivate', 'list', 'set_wake', 'remove_wake', 'set_mode', 'delete_workstream']),
+        action: z.enum([
+          'add_agent',
+          'rotate_key',
+          'deactivate',
+          'list',
+          'set_wake',
+          'remove_wake',
+          'set_mode',
+          'set_header_only',
+          'summary_history',
+          'restore_summary',
+          'delete_workstream',
+        ]),
         account: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,40}$/).optional(),
         agent: agentName.optional(),
         label: z.string().max(120).optional(),
@@ -646,6 +675,8 @@ export function registerTools(server: McpServer, me: Me) {
         url: z.string().max(2000).optional(),
         key: z.string().max(4000).optional(),
         default: z.boolean().default(false),
+        header_only: z.boolean().optional().describe('add_agent / set_header_only: require Authorization: Bearer header'),
+        history_id: z.number().int().optional().describe('restore_summary: specific summary_history #id (default latest)'),
         mode: z.enum(['never', 'urgent', 'always']).optional().describe('set_mode: when this account\'s bots are woken'),
         workstream: wsSlug.optional(),
       }),
@@ -654,16 +685,23 @@ export function registerTools(server: McpServer, me: Me) {
       const base = `${Deno.env.get('SUPABASE_URL')}/functions/v1/codelegate/`
       switch (a.action) {
         case 'list': {
-          const rows = await sql<{ name: string; agent: string; label: string | null; active: boolean; is_admin: boolean; last_seen_at: Date | null; bots: string | null; wake_mode: string }[]>`
-            select p.name, p.agent, p.label, p.active, p.is_admin, p.last_seen_at, p.wake_mode,
+          const rows = await sql<{
+            name: string; agent: string; label: string | null; active: boolean; is_admin: boolean; header_only: boolean
+            last_seen_at: Date | null; bots: string | null; wake_mode: string
+          }[]>`
+            select p.name, p.agent, p.label, p.active, p.is_admin, p.header_only, p.last_seen_at, p.wake_mode,
                    string_agg(b.name || case when b.is_default then ' (default)' else '' end, ', ') as bots
               from codelegate.participants p left join codelegate.bots b on b.participant_id = p.id
              group by p.id order by p.agent, p.name`
-          return ok(rows.map((r) => `- ${r.name} (${r.agent}${r.is_admin ? ', admin' : ''}${r.active ? '' : ', INACTIVE'})${r.label ? ` "${r.label}"` : ''}, last seen ${iso(r.last_seen_at) || 'never'}${r.bots ? `, bots: ${r.bots} (wake ${r.wake_mode})` : ''}`).join('\n'))
+          return ok(rows.map((r) => `- ${r.name} (${r.agent}${r.is_admin ? ', admin' : ''}${r.header_only ? ', header-only' : ''}${r.active ? '' : ', INACTIVE'})${r.label ? ` "${r.label}"` : ''}, last seen ${iso(r.last_seen_at) || 'never'}${r.bots ? `, bots: ${r.bots} (wake ${r.wake_mode})` : ''}`).join('\n'))
         }
         case 'add_agent': {
           if (!a.account || !a.agent) return fail('account and agent are required.')
           const r = await sql<{ k: string }[]>`select codelegate.add_agent(${a.account}, ${a.agent}, ${a.label ?? null}, false) as k`
+          if (a.header_only) {
+            await sql`select codelegate.set_header_only(${a.account}, true)`
+            return ok(`Added ${a.account} (${a.agent}, header-only). Shown once; use Authorization: Bearer header:\nURL: ${base.replace(/\/$/, '')}\nAuthorization: Bearer ${r[0].k}`)
+          }
           return ok(`Added ${a.account} (${a.agent}). Connector URL, shown once; treat it like a password:\n${base}${r[0].k}`)
         }
         case 'rotate_key': {
@@ -679,6 +717,11 @@ export function registerTools(server: McpServer, me: Me) {
         }
         case 'set_wake': {
           if (!a.account || !a.bot || !a.url || !a.key) return fail('account, bot, url and key are required.')
+          try {
+            await validateWebhookUrl(a.url)
+          } catch (e) {
+            return fail(`Invalid webhook URL: ${(e as Error).message}`)
+          }
           await sql`select codelegate.set_wake(${a.account}, ${a.bot}, ${a.url}, ${a.key}, ${a.default})`
           return ok(`Wake-up set for ${a.account}/${a.bot}${a.default ? ' (default bot)' : ''}. The key is in Vault and will not be shown again.`)
         }
@@ -691,6 +734,46 @@ export function registerTools(server: McpServer, me: Me) {
           if (!a.account || !a.mode) return fail('account and mode are required.')
           const r = await sql`update codelegate.participants set wake_mode = ${a.mode} where name = ${a.account}`
           return r.count ? ok(`${a.account}: wake-ups set to ${a.mode}.`) : fail(`No account ${a.account}.`)
+        }
+        case 'set_header_only': {
+          if (!a.account || a.header_only === undefined) return fail('account and header_only are required.')
+          try {
+            await sql`select codelegate.set_header_only(${a.account}, ${a.header_only})`
+            return ok(`${a.account}: header_only set to ${a.header_only}.`)
+          } catch (e) {
+            return fail((e as Error).message)
+          }
+        }
+        case 'summary_history': {
+          if (!a.workstream) return fail('workstream is required.')
+          const ws = await findWs(a.workstream)
+          if (!ws) return fail('No such workstream.')
+          const rows = await sql<{ id: number; previous_summary: string; replaced_at: Date; replaced_by_name: string | null }[]>`
+            select h.id, h.previous_summary, h.replaced_at, p.name as replaced_by_name
+              from codelegate.summary_history h
+              left join codelegate.participants p on p.id = h.replaced_by
+             where h.workstream_id = ${ws.id}
+             order by h.id desc limit 10`
+          if (!rows.length) return ok(`No prior summary history for ${ws.slug}.`)
+          return ok([
+            `Summary history for ${ws.slug}:`,
+            ...rows.map((h) => `- #${h.id} (replaced ${iso(h.replaced_at)}${h.replaced_by_name ? ` by ${h.replaced_by_name}` : ''}): ${h.previous_summary}`),
+          ].join('\n'))
+        }
+        case 'restore_summary': {
+          if (!a.workstream) return fail('workstream is required.')
+          const ws = await findWs(a.workstream)
+          if (!ws) return fail('No such workstream.')
+          const rows = a.history_id !== undefined
+            ? await sql<{ id: number; previous_summary: string }[]>`
+                select id, previous_summary from codelegate.summary_history where workstream_id = ${ws.id} and id = ${a.history_id}`
+            : await sql<{ id: number; previous_summary: string }[]>`
+                select id, previous_summary from codelegate.summary_history where workstream_id = ${ws.id} order by id desc limit 1`
+          if (!rows[0]) {
+            return fail(a.history_id !== undefined ? `No summary history #${a.history_id} for ${ws.slug}.` : `No prior summary history for ${ws.slug}.`)
+          }
+          await sql`update codelegate.workstreams set summary = ${rows[0].previous_summary}, summary_updated_by = ${me.id}, summary_updated_at = now(), updated_at = now() where id = ${ws.id}`
+          return ok(`Restored ${ws.slug} summary from history #${rows[0].id}.`)
         }
         case 'delete_workstream': {
           if (!a.workstream) return fail('workstream is required.')

@@ -5,8 +5,10 @@ import {
   hostMatchesPattern,
   isIpLiteral,
   isPrivateOrReservedIp,
+  postVerifiedWebhook,
   sanitizeContentType,
   validateDownloadUrl,
+  validateWebhookUrl,
 } from '../supabase/functions/codelegate/security.ts'
 
 const tests = []
@@ -254,6 +256,89 @@ test('sanitizeContentType normalizes valid MIME types and rejects shell/header i
   assert.equal(sanitizeContentType('text/plain\r\nX-Inject: 1'), undefined)
   assert.equal(sanitizeContentType(''), undefined)
   assert.equal(sanitizeContentType(undefined), undefined)
+})
+
+// --- validateWebhookUrl & postVerifiedWebhook --------------------------------
+test('validateWebhookUrl accepts public HTTPS hosts and rejects HTTP, custom ports, credentials, local/IP hosts, and private DNS', async () => {
+  const pubOpts = { resolveDns: async () => ['93.184.216.34'] }
+  const u1 = await validateWebhookUrl('https://hooks.example.com/wake', pubOpts)
+  assert.equal(u1.hostname, 'hooks.example.com')
+  const u2 = await validateWebhookUrl('https://hooks.example.com:443/wake', pubOpts)
+  assert.equal(u2.hostname, 'hooks.example.com')
+  const uNx = await validateWebhookUrl('https://example.invalid/not-a-key-1', { resolveDns: async () => [] })
+  assert.equal(uNx.hostname, 'example.invalid')
+
+  await assert.rejects(() => validateWebhookUrl('not-a-url', pubOpts), /invalid webhook URL/)
+  await assert.rejects(() => validateWebhookUrl('http://hooks.example.com/wake', pubOpts), /must use https/)
+  await assert.rejects(() => validateWebhookUrl('https://hooks.example.com:8443/wake', pubOpts), /port 443/)
+  await assert.rejects(() => validateWebhookUrl('https://user:pass@hooks.example.com/wake', pubOpts), /credentials/)
+  await assert.rejects(() => validateWebhookUrl('https://localhost/wake', pubOpts), /private, local, or IP-literal/)
+  await assert.rejects(() => validateWebhookUrl('https://svc.local/wake', pubOpts), /private, local, or IP-literal/)
+  await assert.rejects(() => validateWebhookUrl('https://meta.internal/wake', pubOpts), /private, local, or IP-literal/)
+  await assert.rejects(() => validateWebhookUrl('https://169.254.169.254/latest', pubOpts), /private, local, or IP-literal/)
+  await assert.rejects(() => validateWebhookUrl('https://[::1]/wake', pubOpts), /private, local, or IP-literal/)
+  await assert.rejects(() => validateWebhookUrl('https://0x7f000001/wake', pubOpts), /private, local, or IP-literal/)
+  await assert.rejects(() => validateWebhookUrl('https://2130706433/wake', pubOpts), /private, local, or IP-literal/)
+
+  for (const privateIp of ['127.0.0.1', '10.0.0.5', '169.254.169.254', '::1', '::ffff:127.0.0.1']) {
+    await assert.rejects(
+      () => validateWebhookUrl('https://hooks.example.com/wake', { resolveDns: async () => [privateIp] }),
+      /private or reserved IP/,
+    )
+  }
+})
+
+test('postVerifiedWebhook sends POST with manual redirects and blocks 3xx redirects without forwarding secrets', async () => {
+  const seen = []
+  const okRes = await postVerifiedWebhook(
+    'https://hooks.example.com/wake',
+    'secret_tok',
+    { event: 'task', bot: 'Master' },
+    {
+      resolveDns: async () => ['93.184.216.34'],
+      fetchFn: async (input, init) => {
+        seen.push({ input: String(input), init })
+        return new Response('accepted', { status: 200 })
+      },
+    },
+  )
+  assert.deepEqual(okRes, { ok: true, status: 200 })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].init?.method, 'POST')
+  assert.equal(seen[0].init?.redirect, 'manual')
+  assert.equal(seen[0].init?.headers?.Authorization, 'Bearer secret_tok')
+
+  const failRes = await postVerifiedWebhook(
+    'https://hooks.example.com/wake',
+    'secret_tok',
+    { event: 'task' },
+    {
+      resolveDns: async () => ['93.184.216.34'],
+      fetchFn: async () => new Response('unauthorized', { status: 401 }),
+    },
+  )
+  assert.deepEqual(failRes, { ok: false, status: 401 })
+
+  for (const code of [301, 302, 307, 308]) {
+    let calls = 0
+    await assert.rejects(
+      () =>
+        postVerifiedWebhook(
+          'https://hooks.example.com/wake',
+          'secret_tok',
+          { event: 'task' },
+          {
+            resolveDns: async () => ['93.184.216.34'],
+            fetchFn: async () => {
+              calls++
+              return new Response(null, { status: code, headers: { Location: 'https://evil.example.com/steal' } })
+            },
+          },
+        ),
+      /redirect blocked/,
+    )
+    assert.equal(calls, 1)
+  }
 })
 
 // --- Runner ------------------------------------------------------------------

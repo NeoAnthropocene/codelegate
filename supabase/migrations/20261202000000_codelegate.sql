@@ -29,10 +29,13 @@ create table if not exists codelegate.participants (
   created_at    timestamptz not null default now(),
   last_seen_at  timestamptz,
   -- When this account's bots are woken: never | urgent (default) | always.
-  wake_mode     text not null default 'urgent' check (wake_mode in ('never', 'urgent', 'always'))
+  wake_mode     text not null default 'urgent' check (wake_mode in ('never', 'urgent', 'always')),
+  header_only   boolean not null default false
 );
 alter table codelegate.participants
   add column if not exists wake_mode text not null default 'urgent' check (wake_mode in ('never', 'urgent', 'always'));
+alter table codelegate.participants
+  add column if not exists header_only boolean not null default false;
 
 -- Bots inside an account that can be woken by webhook (for example several
 -- GrokBot Bots on one account). A handoff marked urgent wakes the bot named
@@ -127,6 +130,24 @@ create table if not exists codelegate.files (
   created_at      timestamptz not null default now()
 );
 
+create table if not exists codelegate.summary_history (
+  id               bigint generated always as identity primary key,
+  workstream_id    uuid not null references codelegate.workstreams(id) on delete cascade,
+  previous_summary text not null,
+  previous_by      uuid references codelegate.participants(id) on delete set null,
+  replaced_by      uuid references codelegate.participants(id) on delete set null,
+  replaced_at      timestamptz not null default now()
+);
+create index if not exists summary_history_ws_idx on codelegate.summary_history (workstream_id, id desc);
+
+create table if not exists codelegate.rate_windows (
+  participant_id uuid not null references codelegate.participants(id) on delete cascade,
+  bucket         text not null,
+  window_start   timestamptz not null default now(),
+  hits           int not null default 0,
+  primary key (participant_id, bucket)
+);
+
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('codelegate-files', 'codelegate-files', false, 52428800)
 on conflict (id) do nothing;
@@ -134,7 +155,7 @@ on conflict (id) do nothing;
 do $$
 declare t text;
 begin
-  foreach t in array array['participants','bots','workstreams','handoffs','entries','activity','files'] loop
+  foreach t in array array['participants','bots','workstreams','handoffs','entries','activity','files','summary_history','rate_windows'] loop
     execute format('alter table codelegate.%I enable row level security', t);
   end loop;
 end $$;
@@ -161,6 +182,34 @@ begin
   update codelegate.participants set key_hash = encode(extensions.digest(v_key, 'sha256'), 'hex') where name = p_name;
   if not found then raise exception 'no account named %', p_name; end if;
   return v_key;
+end $$;
+
+create or replace function codelegate.set_header_only(p_name text, p_header_only boolean) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  update codelegate.participants set header_only = p_header_only where name = p_name;
+  if not found then raise exception 'no account named %', p_name; end if;
+end $$;
+
+create or replace function codelegate.check_rate(
+  p_participant uuid, p_bucket text, p_limit int, p_window_sec int
+) returns boolean
+language plpgsql security definer set search_path = '' as $$
+declare v_hits int;
+begin
+  insert into codelegate.rate_windows (participant_id, bucket, window_start, hits)
+  values (p_participant, p_bucket, now(), 1)
+  on conflict (participant_id, bucket) do update
+    set hits = case
+          when codelegate.rate_windows.window_start <= now() - make_interval(secs => p_window_sec) then 1
+          else codelegate.rate_windows.hits + 1
+        end,
+        window_start = case
+          when codelegate.rate_windows.window_start <= now() - make_interval(secs => p_window_sec) then now()
+          else codelegate.rate_windows.window_start
+        end
+  returning hits into v_hits;
+  return v_hits <= p_limit;
 end $$;
 
 -- Register or replace a bot's wake-up webhook. The key goes into Vault.
@@ -228,10 +277,26 @@ update codelegate.workstreams w
   from (select distinct on (workstream_id) workstream_id, body from codelegate.entries order by workstream_id, created_at) e
  where e.workstream_id = w.id and coalesce(w.summary, '') = '';
 
+-- Preserve prior manually written summaries before overwriting.
+create or replace function codelegate.archive_summary() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  if coalesce(old.summary, '') <> ''
+     and old.summary not like '(auto, from the first entry)%'
+     and new.summary is distinct from old.summary then
+    insert into codelegate.summary_history (workstream_id, previous_summary, previous_by, replaced_by)
+    values (old.id, old.summary, old.summary_updated_by, new.summary_updated_by);
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists archive_summary on codelegate.workstreams;
+create trigger archive_summary before update of summary on codelegate.workstreams
+  for each row execute function codelegate.archive_summary();
 
 -- The database version the server checks. Raise it whenever this file adds something the server
 -- needs, together with SCHEMA_VERSION in supabase/functions/codelegate/tools.ts.
 create or replace function codelegate.schema_version() returns int
-language sql immutable set search_path = '' as $$ select 2 $$;
+language sql immutable set search_path = '' as $$ select 3 $$;
 
 revoke all on all functions in schema codelegate from public, anon, authenticated;

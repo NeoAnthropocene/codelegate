@@ -14,7 +14,15 @@ jobs:
           deno-version: v2.x
       - name: Type-check the server
         working-directory: supabase/functions/codelegate
-        run: deno check index.ts
+        run: |
+          if [ ! -f deno.lock ]; then
+            deno cache --lock=deno.lock index.ts
+            echo "=== DENO_LOCK_B64_START ==="
+            base64 -w0 deno.lock
+            echo ""
+            echo "=== DENO_LOCK_B64_END ==="
+          fi
+          deno check --frozen index.ts
       - name: Run security unit tests
         run: deno run --allow-env scripts/security-test.mjs
       - name: Skills copied into the server are up to date

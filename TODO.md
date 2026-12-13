@@ -4,7 +4,7 @@ Ideas worth trying once real use shows they're needed. Each says what it is, why
 
 ## Next up (hardened branch roadmap)
 
-- [ ] **1. Live deploy & verification of `v1.5.0` (`Skills over MCP`):** deploy `1.5.0` to Supabase, run `scripts/smoke-test.mjs` (`ALL PASSED`, including the 7 SEP-2640 & `resources/read` checks), verify `codelegate:codelegate` auto-discovery in Claude Code `v2.1.332+` (`/skills`) and Claude connectors, and remove duplicate local `~/.claude/skills/codelegate/SKILL.md` files once confirmed.
+- [ ] **1. Gate 3 live staging verification & `hardened` cutover (`v1.5.0` Skills over MCP + `v1.6.0` hardening `#1–#5`):** deploy `hardened-staging` as `codelegate-staging`, pass `scripts/smoke-test.mjs` (`ALL PASSED`), fast-forward `hardened`, redeploy live `codelegate`, verify `/skills` in Claude Code `v2.1.332+`, and remove duplicate local `~/.claude/skills/codelegate/SKILL.md`.
 - [ ] **2. Instant cross-agent vision & inline reading for ChatGPT outputs (`files` `action: "read"` + `codelegate://files/{id}` resources):**
   - Return native MCP `{ type: "image", data, mimeType }` content blocks for PNG/JPEG/WebP/GIF (≤ 5 MB) so Claude, Claude Code, Antigravity, Codex, and Cline can *see* ChatGPT-generated images, mockups, and charts directly with vision instead of getting only a signed URL that hosted web chats cannot fetch.
   - Return inline UTF-8 text (and expose `codelegate://files/{id}` via `resources/read`) for Markdown/JSON/CSV/code files (≤ 1 MB), with signed-URL fallback for larger binaries up to 50 MB.

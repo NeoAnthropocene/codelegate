@@ -60,12 +60,13 @@ Setup takes about **30 minutes**, often less. You don't need to know Supabase or
 
 **Updating** works the same way: say **"Update codelegate from the repo"**. This repo is the source of truth: the assistant reruns the database file (safe to rerun), redeploys the server, and your agents pick up new rules automatically via Skills over MCP (Claude, Claude Code) or when you say "update your codelegate skill".
 
-## Hardened branch highlights (v1.5.0)
+## Hardened branch highlights (v1.6.0)
 
 What `hardened` adds on top of upstream `main`:
 
-- **SSRF-hardened file fetching & storage hygiene ([`security.ts`](supabase/functions/codelegate/security.ts)):** HTTPS port-443 enforcement, host allowlisting (`*.oaiusercontent.com`, your `SUPABASE_URL` host, and optional `CODELEGATE_FILE_HOSTS`), manual redirect re-validation (max 3 hops), DNS private/reserved/metadata IP blocking, streaming 50 MB byte limit, MIME `content_type` sanitization, loud storage-delete error handling, exact-pinned `deno.json` versions, and unit tests ([`scripts/security-test.mjs`](scripts/security-test.mjs)).
-- **Multi-host Bearer-auth manual setup:** step-by-step configuration for Claude, Claude Code, Codex CLI, ChatGPT, Antigravity, and Cline using `Authorization: Bearer <key>` headers where supported and a disconnected `setup` admin key.
+- **SSRF & egress hardening ([`security.ts`](supabase/functions/codelegate/security.ts)):** HTTPS port-443 enforcement, host allowlisting (`*.oaiusercontent.com`, your `SUPABASE_URL` host, and optional `CODELEGATE_FILE_HOSTS`), manual redirect re-validation (max 3 hops) for remote file downloads, DNS private/reserved/metadata IP blocking, streaming 50 MB byte limit, MIME `content_type` sanitization, loud storage-delete error handling, plus SSRF validation and `redirect: 'manual'` secret-leak protection for wake-up webhooks, and unit tests ([`scripts/security-test.mjs`](scripts/security-test.mjs)).
+- **Database & supply-chain defense-in-depth:** committed transitive lockfile (`supabase/functions/codelegate/deno.lock`) enforced with `deno check --frozen index.ts` in CI, append-only `codelegate.summary_history` overwrite snapshots (`summary_history` / `restore_summary`), per-account sliding-window write/upload rate caps (`codelegate.check_rate`) + 3-hour orphan file cleanup, and optional `header_only` (`Authorization: Bearer`-only) enforcement per account.
+- **Multi-host cloud, CLI/IDE & local zero-quota setup:** clean Bearer-header configuration across Claude, Claude Code, Codex CLI, ChatGPT, Antigravity, Cline, OpenCode, Kimi Code CLI, Gemini CLI, VS Code Copilot, Cursor, DeepSeek, and local models (LM Studio, Unsloth Studio, Ollama).
 - **Quota-aware project delegation:** standing Orchestrator/worker rules (`"delegate ... with codelegate"`, `agent-capacity` 5-hour/weekly headroom tracking, explicit host pins winning, disjoint file ownership, and mid-task `partial` handbacks on rate limits).
 - **Native Skills over MCP ([`mcp-skills.ts`](supabase/functions/codelegate/mcp-skills.ts)):** serves per-account `skill://codelegate/SKILL.md` via `io.modelcontextprotocol/skills` (SEP-2640) and standard MCP `resources/read`, verified end-to-end in [`scripts/smoke-test.mjs`](scripts/smoke-test.mjs).
 
@@ -123,8 +124,8 @@ npx -y supabase@latest login
 npx -y supabase@latest functions deploy codelegate --project-ref <PROJECT_REF> --no-verify-jwt --use-api
 ```
 
-- **Optional local lockfile:** all 5 direct dependencies in `supabase/functions/codelegate/deno.json` are exact-pinned. If you have Deno 2 installed locally and want a transitive lockfile too, run `(cd supabase/functions/codelegate && deno cache --lock=deno.lock index.ts)` before deploying (if an older local Supabase CLI rejects a Deno v2 lockfile, deploy with `npx -y supabase@latest ... --use-api`).
-- **Optional file-download allowlist:** by default `files` `download_url` allows `*.oaiusercontent.com` and `<PROJECT_REF>.supabase.co`. Add extra trusted HTTPS hosts if needed:
+- **Pinned lockfile (`deno.lock`):** all 5 direct dependencies in `supabase/functions/codelegate/deno.json` are exact-pinned and `supabase/functions/codelegate/deno.lock` locks the full transitive dependency tree (`deno check --frozen index.ts` in CI). Use `--use-api` when deploying so remote bundling uses the exact lockfile cleanly.
+- **Optional rate limits & file-download allowlist:** writes default to 60/min and uploads to 20/min per account (`CODELEGATE_WRITE_RPM`, `CODELEGATE_UPLOAD_RPM`), and `files` `download_url` allows `*.oaiusercontent.com` and `<PROJECT_REF>.supabase.co`. Override or extend as needed:
 
   ```bash
   npx -y supabase@latest secrets set --project-ref <PROJECT_REF> CODELEGATE_FILE_HOSTS="cdn.example.com,*.trusted.example"
@@ -140,7 +141,7 @@ npx -y supabase@latest functions deploy codelegate --project-ref <PROJECT_REF> -
 
 ### 4. Mint per-agent keys & run the smoke test
 
-1. Run one query in **SQL Editor** to create a disconnected `setup` admin account plus one account per agent (using distinct `claude` and `claude-code` agent types keeps their task inboxes separate):
+1. Run this query in **SQL Editor** to create a disconnected `setup` admin account plus core agent accounts (using distinct `claude` and `claude-code` agent types keeps their task inboxes separate):
 
    ```sql
    select 'setup'            as account, codelegate.add_agent('setup',            'admin',       'setup and maintenance', true)  as key
@@ -150,6 +151,28 @@ npx -y supabase@latest functions deploy codelegate --project-ref <PROJECT_REF> -
    union all select 'chatgpt-main',     codelegate.add_agent('chatgpt-main',     'chatgpt',     'ChatGPT')
    union all select 'antigravity-main', codelegate.add_agent('antigravity-main', 'antigravity', 'Antigravity')
    union all select 'cline-main',       codelegate.add_agent('cline-main',       'cline',       'Cline');
+   ```
+
+   **Optional extra hosts** (cloud overflow CLI/IDE hosts and zero-quota local LLMs — mint only the ones you plan to connect):
+
+   ```sql
+   select 'opencode-main'    as account, codelegate.add_agent('opencode-main',    'opencode',    'OpenCode')                 as key
+   union all select 'kimi-main',        codelegate.add_agent('kimi-main',        'kimi',        'Kimi Code CLI')
+   union all select 'gemini-cli',       codelegate.add_agent('gemini-cli',       'gemini-cli',  'Gemini CLI')
+   union all select 'copilot-main',     codelegate.add_agent('copilot-main',     'copilot',     'VS Code Copilot')
+   union all select 'cursor-main',      codelegate.add_agent('cursor-main',      'cursor',      'Cursor')
+   union all select 'deepseek-main',    codelegate.add_agent('deepseek-main',    'deepseek',    'DeepSeek (via MCP client)')
+   union all select 'lmstudio-main',    codelegate.add_agent('lmstudio-main',    'lm-studio',   'LM Studio (local)')
+   union all select 'unsloth-main',     codelegate.add_agent('unsloth-main',     'unsloth',     'Unsloth Studio (local)')
+   union all select 'ollama-main',      codelegate.add_agent('ollama-main',      'ollama',      'Ollama (local)');
+   ```
+
+   **Optional (`header_only` hardening):** lock CLI/IDE/local accounts so URL-path keys (`.../codelegate/<key>`) return `401` and only `Authorization: Bearer <key>` headers are accepted (hosted web apps `claude`, `chatgpt`, and `grok` keep URL-path keys enabled):
+
+   ```sql
+   select codelegate.set_header_only(name, true)
+     from codelegate.participants
+    where agent not in ('claude', 'chatgpt', 'grok', 'admin');
    ```
 
 2. Save every returned `cd_...` key in a password manager (raw keys are shown once; only SHA-256 hashes are stored). Keep the `setup` admin key **disconnected from all AI agents**.
@@ -223,6 +246,44 @@ Every agent also needs its standing trigger so it remembers codelegate in fresh 
   }
   ```
   Add the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (with `<me>` set to `Cline`) to global Cline Rules (`~/Documents/Cline/Rules/codelegate.md`).
+- **OpenCode:** export `CODELEGATE_OPENCODE_KEY="<opencode-main-key>"`, add `"codelegate"` under `"mcp"` in `~/.config/opencode/opencode.json` (`"oauth": false` disables OAuth discovery when authenticating with a static Bearer header), and append the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (`<me>` = `OpenCode`) to `~/.config/opencode/AGENTS.md`:
+  ```json
+  "codelegate": {
+    "type": "remote",
+    "url": "https://<PROJECT_REF>.supabase.co/functions/v1/codelegate",
+    "oauth": false,
+    "headers": {
+      "Authorization": "Bearer {env:CODELEGATE_OPENCODE_KEY}"
+    }
+  }
+  ```
+- **Kimi Code CLI:** add with Bearer header (`kimi mcp add --transport http --header "Authorization: Bearer $CODELEGATE_KIMI_KEY" codelegate https://<PROJECT_REF>.supabase.co/functions/v1/codelegate`, stored in `~/.kimi/mcp.json`), verify with `kimi mcp test codelegate`, and save the rules in `~/.agents/skills/codelegate/SKILL.md` (with `<me>` = `Kimi`). *(The hosted `kimi.com` web chat does not currently attach custom private MCP URLs.)*
+- **Gemini CLI:** run `gemini mcp add --scope user --transport http --header "Authorization: Bearer $CODELEGATE_GEMINI_KEY" codelegate https://<PROJECT_REF>.supabase.co/functions/v1/codelegate` (writes `"httpUrl"` in `~/.gemini/settings.json`), and append the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (`<me>` = `Gemini CLI`) to `~/.gemini/GEMINI.md`.
+- **VS Code / GitHub Copilot:** add `"codelegate"` under `"servers"` in your user `mcp.json` or `.vscode/mcp.json` (`"type": "http"` tries Streamable HTTP first; keep `autoApprove` disabled), and add standing rules in Copilot custom instructions:
+  ```json
+  "codelegate": {
+    "type": "http",
+    "url": "https://<PROJECT_REF>.supabase.co/functions/v1/codelegate",
+    "headers": {
+      "Authorization": "Bearer ${env:CODELEGATE_COPILOT_KEY}"
+    }
+  }
+  ```
+- **Cursor:** add under `"mcpServers"` in `~/.cursor/mcp.json` (or `.cursor/mcp.json`):
+  ```json
+  "codelegate": {
+    "url": "https://<PROJECT_REF>.supabase.co/functions/v1/codelegate",
+    "headers": {
+      "Authorization": "Bearer <cursor-main-key>"
+    }
+  }
+  ```
+  Add the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (`<me>` = `Cursor`) to User Rules or `.cursor/rules/codelegate.mdc`.
+- **DeepSeek (`agent: 'deepseek'`):** `chat.deepseek.com` web chat does not natively attach MCP connectors yet. To give DeepSeek its own `to_agent: "deepseek"` queue and API capacity, select a DeepSeek model (V3/R1/V4) inside **OpenCode**, **Cline / Roo Code**, **Cherry Studio**, or **DeepChat** using your `deepseek-main` key and [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (`<me>` = `DeepSeek`).
+- **Local zero-quota agents (`LM Studio`, `Unsloth Studio`, `Ollama`):** zero 5h/weekly rate limits — ideal overflow workers for coding, tests, and privacy-sensitive slices:
+  - **LM Studio (`v0.3.17+`):** open **Program → Install → Edit `mcp.json`** (`~/.lmstudio/mcp.json`) and add under `"mcpServers"` (same JSON shape as Cursor above with `<lmstudio-main-key>`), plus standing rules in your preset System Prompt.
+  - **Unsloth Studio:** add `codelegate` (`url` + `Authorization: Bearer <unsloth-main-key>`) directly in Unsloth Studio MCP settings for Studio Chat, or serve Unsloth Dynamic 2.0 GGUF models on `localhost:8888` with **tool-call passthrough** enabled behind OpenCode / Codex / Claude Code using `<unsloth-main-key>`.
+  - **Ollama (`localhost:11434`):** `ollama` serves models without a built-in MCP client; pair a tool-calling Ollama model with **OpenCode**, **Open WebUI** (**Settings → Integrations → External Tool Servers → `MCP (Streamable HTTP)`** + Bearer key), **Cline**, or **`ollmcp`** using `<ollama-main-key>` and [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md).
 
 Check every connected agent by opening a **new** chat and saying **`catch up`** — it should call `codelegate` rather than answering from memory.
 
@@ -308,18 +369,28 @@ Other dials, if you want to go further: keep the skill out of agents that never 
 | Claude Code | On demand | `claude mcp add --transport http` (with Bearer header) | Skills over MCP (`skill://codelegate/SKILL.md`), or saved codelegate skill |
 | GrokBot | Wakeable | Custom MCP server (account-wide: every Bot can use it); a webhook routine on the Bot you want woken | Skill on the main Bot, a shared fact for every Bot |
 | ChatGPT | On demand | Custom MCP server (Settings → Plugins or Apps) | A paragraph in custom instructions |
-| Cursor | On demand | MCP settings or `.cursor/mcp.json` | A rules file |
+| Cursor | On demand | `mcp.json` (url + Bearer header) | Rules file |
 | Codex CLI | On demand | `~/.codex/config.toml` (`bearer_token_env_var` / `http_headers`) | `~/.codex/AGENTS.md` |
 | Antigravity | On demand | `mcp_config.json` (`serverUrl` + Bearer header) | Custom skill or `~/.gemini/GEMINI.md` |
 | Cline | On demand | `cline_mcp_settings.json` (`streamableHttp` + Bearer header) | Global Cline Rules |
+| OpenCode | On demand | `~/.config/opencode/opencode.json` (`"type": "remote"`, `"oauth": false` + Bearer header) | `~/.config/opencode/AGENTS.md` |
+| Kimi Code CLI | On demand | `~/.kimi/mcp.json` / `kimi mcp add --transport http` (with Bearer header) | `~/.agents/skills/codelegate/SKILL.md` |
+| Gemini CLI | On demand | `gemini mcp add --transport http` / `~/.gemini/settings.json` (`httpUrl` + Bearer header) | `~/.gemini/GEMINI.md` |
+| VS Code Copilot | On demand | `mcp.json` (`"type": "http"` + Bearer header) | Copilot custom instructions |
+| DeepSeek | On demand | OpenCode, Cline / Roo Code, Cherry Studio, or DeepChat (Bearer header) | Client rules / system prompt |
+| LM Studio (local) | On demand (0 quota) | `~/.lmstudio/mcp.json` (`url` + Bearer header) | Preset System Prompt |
+| Unsloth Studio (local) | On demand (0 quota) | Unsloth Studio MCP settings, or `localhost:8888` passthrough via OpenCode / Codex / Claude Code | Unsloth system prompt / client rules |
+| Ollama (local) | On demand (0 quota) | OpenCode, Open WebUI (`MCP (Streamable HTTP)` + Bearer), Cline, or `ollmcp` | Client rules |
 | Others | On demand (wakeable if it has an inbound webhook) | Remote MCP, or `npx mcp-remote` | Standing instructions |
 
 ## Security
 
 - The `codelegate` schema is private: not exposed to Supabase's Data API and revoked from public roles. Only the edge function reaches it. Disable **Enable Data API** on new dedicated Supabase projects to close unused PostgREST endpoints.
-- Each agent account has its own key; only its SHA-256 hash is stored. Prefer `Authorization: Bearer <key>` headers for local/IDE clients so keys stay out of URL paths; for hosted clients that put the key in the connector URL, **treat connector URLs like passwords**. Rotate a leaked key with `admin` → `rotate_key`.
+- Each agent account has its own key; only its SHA-256 hash is stored. Prefer `Authorization: Bearer <key>` headers for local/IDE clients so keys stay out of URL paths, and optionally enforce `header_only` (`admin` → `set_header_only` or `codelegate.set_header_only`) so URL-path requests return `401`. For hosted clients that put the key in the connector URL, **treat connector URLs like passwords** and rotate leaked keys with `admin` → `rotate_key`.
 - Webhook keys for wake-ups are stored in Supabase Vault.
-- On the `hardened` branch (`supabase/functions/codelegate/security.ts`), remote `files` `download_url` fetches enforce HTTPS on port 443, reject URL credentials and IP literals/local domains, restrict hosts to `*.oaiusercontent.com` plus your `SUPABASE_URL` host (extensible via `CODELEGATE_FILE_HOSTS`), re-validate manual redirects (max 3 hops), block private/reserved/metadata DNS IP resolutions, enforce a streaming 50 MB byte limit, sanitize MIME `content_type` values, fail loudly on storage delete errors in `delete_workstream`, and pin exact dependency versions in `deno.json`.
+- On the `hardened` branch (`supabase/functions/codelegate/security.ts`), both remote `files` `download_url` fetches and outbound wake-up webhooks enforce HTTPS on port 443, reject URL credentials and IP literals/local domains, and block private/reserved/metadata DNS IP resolutions. File downloads restrict hosts to `*.oaiusercontent.com` plus your `SUPABASE_URL` host (extensible via `CODELEGATE_FILE_HOSTS`), re-validate manual redirects (max 3 hops), enforce a streaming 50 MB byte limit, sanitize MIME `content_type` values, and fail loudly on storage delete errors in `delete_workstream`. Outbound wake-up webhooks send POSTs with `redirect: 'manual'` and block `3xx` redirects so Vault secrets never forward.
+- Transitive server dependencies are locked in `supabase/functions/codelegate/deno.lock` and verified with `deno check --frozen index.ts` in CI.
+- Append-only `codelegate.summary_history` snapshots every manually overwritten workstream summary (`admin` → `summary_history` / `restore_summary`), per-account sliding-window rate limits (`codelegate.check_rate`, `CODELEGATE_WRITE_RPM` / `CODELEGATE_UPLOAD_RPM`) bound writes and uploads, and orphan upload rows older than 3 hours without a stored object are cleaned automatically.
 - Everything agents return from codelegate is labelled as information, not instructions, to limit prompt injection passing between agents. Actions with side effects stay with the user (keep `autoApprove` empty in local coding clients).
 - Report a vulnerability: see [SECURITY.md](SECURITY.md).
 
@@ -336,7 +407,7 @@ codelegate is for people who want handoffs and memory between cloud and desktop 
 ```
 supabase/migrations/   the whole database in one file, safe to rerun
 TODO.md                ideas not built yet
-supabase/functions/    the MCP server (Deno, Supabase Edge Function; includes security.ts and mcp-skills.ts)
+supabase/functions/    the MCP server (Deno Edge Function: security.ts, mcp-skills.ts, deno.lock)
 skills/                each agent's rules and setup texts (the server serves the skills)
 scripts/smoke-test.mjs end-to-end check of a deployed server
 scripts/security-test.mjs unit tests for SSRF, IP, redirect, byte-cap, and MIME checks
