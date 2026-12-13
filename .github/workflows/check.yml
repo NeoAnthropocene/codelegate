@@ -12,22 +12,9 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      - name: Type-check the server
+      - name: Type-check the server (frozen lockfile)
         working-directory: supabase/functions/codelegate
-        run: |
-          if [ ! -f deno.lock ]; then
-            deno cache --lock=deno.lock index.ts
-            B64=$(gzip -9 -c deno.lock | base64 -w0)
-            LEN=${#B64}
-            IDX=0
-            POS=0
-            while [ $POS -lt $LEN ]; do
-              echo "::notice title=DENO_LOCK_${IDX}::${B64:$POS:3500}"
-              IDX=$((IDX + 1))
-              POS=$((POS + 3500))
-            done
-          fi
-          deno check --frozen index.ts
+        run: deno check --frozen index.ts
       - name: Run security unit tests
         run: deno run --allow-env scripts/security-test.mjs
       - name: Skills copied into the server are up to date
