@@ -22,9 +22,9 @@ jobs:
             IDX=0
             POS=0
             while [ $POS -lt $LEN ]; do
-              echo "::notice title=DENO_LOCK_${IDX}::${B64:$POS:30000}"
+              echo "::notice title=DENO_LOCK_${IDX}::${B64:$POS:3500}"
               IDX=$((IDX + 1))
-              POS=$((POS + 30000))
+              POS=$((POS + 3500))
             done
           fi
           deno check --frozen index.ts
