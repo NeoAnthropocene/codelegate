@@ -2,6 +2,17 @@
 
 Ideas worth trying once real use shows they're needed. Each says what it is, why it might help, and what is known so far.
 
+## Next up (hardened branch roadmap)
+
+- [ ] **1. Live deploy & verification of `v1.5.0` (`Skills over MCP`):** deploy `1.5.0` to Supabase, run `scripts/smoke-test.mjs` (`ALL PASSED`, including the 7 SEP-2640 & `resources/read` checks), verify `codelegate:codelegate` auto-discovery in Claude Code `v2.1.332+` (`/skills`) and Claude connectors, and remove duplicate local `~/.claude/skills/codelegate/SKILL.md` files once confirmed.
+- [ ] **2. Instant cross-agent vision & inline reading for ChatGPT outputs (`files` `action: "read"` + `codelegate://files/{id}` resources):**
+  - Return native MCP `{ type: "image", data, mimeType }` content blocks for PNG/JPEG/WebP/GIF (≤ 5 MB) so Claude, Claude Code, Antigravity, Codex, and Cline can *see* ChatGPT-generated images, mockups, and charts directly with vision instead of getting only a signed URL that hosted web chats cannot fetch.
+  - Return inline UTF-8 text (and expose `codelegate://files/{id}` via `resources/read`) for Markdown/JSON/CSV/code files (≤ 1 MB), with signed-URL fallback for larger binaries up to 50 MB.
+  - Watch Anthropic's `io.modelcontextprotocol/files` (**File Uploads**) extension rollout for direct `claude.ai` user-attachment uploads into `codelegate`.
+- [ ] **3. Opt-in MCP Tasks (`io.modelcontextprotocol/tasks`) on `handoff` (`wait: true`):**
+  - Let task-capable clients (Claude, Claude Code) opt into a durable `CreateTaskResult` (`taskId = handoff.id`, `status: "working"`, `pollIntervalMs: 15000`, capped 30–60 min `ttlMs`) via `wait: true` on `handoff`, backed by stateless JSON-RPC handlers (`tasks/get`, `tasks/result`, `tasks/list`, `tasks/cancel`) over `codelegate.handoffs`.
+  - Auto-resumes the waiting Orchestrator chat when GrokBot, Codex, ChatGPT, Cline, or Antigravity completes the handoff (and surfaces `status: "input_required"` when completed as `needs_input`), while keeping normal queued handoffs zero-polling.
+
 ## A Claude chat checks back on tasks it handed off
 
 **Idea:** after a Claude chat hands a task to another agent (for example GrokBot), it schedules a check-in for itself (say in 15 minutes). When the check-in fires, it looks up the task: if it's finished, it reports the result in the same chat and carries on with the next step; if not, it checks again later.

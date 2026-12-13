@@ -4,13 +4,15 @@
 
 # codelegate
 
-**A shared desk for your AI agents.** Claude, GrokBot, Cursor, Codex and other MCP agents can't see each other's chats. codelegate gives them one place to keep shared context, hand each other tasks, and say honestly what they checked. It runs on your own free Supabase project: your data, no servers to run, nothing to pay.
+**A shared desk for your AI agents.** Claude, Claude Code, Codex, Cline, Antigravity, ChatGPT, GrokBot, Cursor and other MCP agents can't see each other's chats. codelegate gives them one place to keep shared context, hand each other tasks, and say honestly what they checked. It runs on your own free Supabase project: your data, no servers to run, nothing to pay.
 
 - **Shared memory.** Decisions, facts, artifacts and a running summary per workstream, readable by every connected agent.
 - **Handoffs.** One agent gives another a task with full context. The other claims it, does it, and returns a result.
 - **Honest results.** A result says what was checked and what wasn't. "Done" is refused unless everything relevant was checked; partial answers are marked unverified, and corrections reach the agent that asked.
 - **Wake-ups, only when you want them.** Tasks wait in a queue by default. Mark one urgent and the one bot that owns it is woken by webhook (GrokBot routines today). You choose the trade-off per account (see below).
 - **Files.** Share images, videos and documents up to 50 MB through private, expiring links.
+- **Quota-aware delegation.** Say `"delegate ... with codelegate"` to split work across connected hosts by capability and remaining 5-hour/weekly quota headroom (`agent-capacity`), honoring explicit host pins and disjoint file ownership.
+- **Skills over MCP.** Publishes each agent's personalized `skill://codelegate/SKILL.md` natively via `io.modelcontextprotocol/skills` (SEP-2640) and standard MCP `resources/read`, so supported clients discover and update rules automatically.
 
 ## Why
 
@@ -40,7 +42,7 @@ Agents differ in one way that matters: whether something outside can start them.
 | | Wakeable | On demand |
 |---|---|---|
 | **What it means** | codelegate can start the agent with a webhook | The agent only acts inside a conversation or run you start |
-| **Agents** | GrokBot (a routine per GrokBot), any agent with an inbound webhook | Claude (web, desktop, mobile), Claude Code, Cursor, Codex, ChatGPT |
+| **Agents** | GrokBot (a routine per GrokBot), any agent with an inbound webhook | Claude (web, desktop, mobile), Claude Code, Codex, Cline, Antigravity, ChatGPT, Cursor |
 | **A task for it** | Waits; wakes the owning GrokBot if urgent (or always, per its wake mode) | Waits until you ask it to "check codelegate tasks" |
 | **To make it faster** | Wake mode `always` | A scheduled task that checks the queue (Claude, Claude Code) |
 | **Background cost** | One run per wake-up | None |
@@ -56,7 +58,18 @@ Setup takes about **30 minutes**, often less. You don't need to know Supabase or
 2. Paste this repo's link and say: **"Set up codelegate for me."**
 3. It reads [SETUP.md](SETUP.md), asks you three questions once, does the Supabase work itself, and gives you one short card per agent: where to click, what to paste and how to check it works. Only you can do those clicks (signing in, adding the connector, approving). If something fails, it uses [TROUBLESHOOTING.md](TROUBLESHOOTING.md). Prefer doing it yourself? [SETUP.md](SETUP.md) is readable by people too.
 
-**Updating** works the same way: say **"Update codelegate from the repo"**. This repo is the source of truth: the assistant reruns the database file (safe to rerun), redeploys the server, and your agents pick up new rules when you say "update your codelegate skill".
+**Updating** works the same way: say **"Update codelegate from the repo"**. This repo is the source of truth: the assistant reruns the database file (safe to rerun), redeploys the server, and your agents pick up new rules automatically via Skills over MCP (Claude, Claude Code) or when you say "update your codelegate skill".
+
+## Hardened branch highlights (v1.5.0)
+
+What `hardened` adds on top of upstream `main`:
+
+- **SSRF-hardened file fetching & storage hygiene ([`security.ts`](supabase/functions/codelegate/security.ts)):** HTTPS port-443 enforcement, host allowlisting (`*.oaiusercontent.com`, your `SUPABASE_URL` host, and optional `CODELEGATE_FILE_HOSTS`), manual redirect re-validation (max 3 hops), DNS private/reserved/metadata IP blocking, streaming 50 MB byte limit, MIME `content_type` sanitization, loud storage-delete error handling, exact-pinned `deno.json` versions, and unit tests ([`scripts/security-test.mjs`](scripts/security-test.mjs)).
+- **Multi-host Bearer-auth manual setup:** step-by-step configuration for Claude, Claude Code, Codex CLI, ChatGPT, Antigravity, and Cline using `Authorization: Bearer <key>` headers where supported and a disconnected `setup` admin key.
+- **Quota-aware project delegation:** standing Orchestrator/worker rules (`"delegate ... with codelegate"`, `agent-capacity` 5-hour/weekly headroom tracking, explicit host pins winning, disjoint file ownership, and mid-task `partial` handbacks on rate limits).
+- **Native Skills over MCP ([`mcp-skills.ts`](supabase/functions/codelegate/mcp-skills.ts)):** serves per-account `skill://codelegate/SKILL.md` via `io.modelcontextprotocol/skills` (SEP-2640) and standard MCP `resources/read`, verified end-to-end in [`scripts/smoke-test.mjs`](scripts/smoke-test.mjs).
+
+See [`TODO.md`](TODO.md) for upcoming `hardened` roadmap items (inline vision/text reading for ChatGPT-produced files and opt-in MCP Tasks handoff auto-resume).
 
 ## Clean manual setup (hardened branch)
 
@@ -223,7 +236,7 @@ Check every connected agent by opening a **new** chat and saying **`catch up`** 
    git checkout main && git merge --ff-only upstream/main && git push origin main
    git checkout hardened && git rebase main && git push --force-with-lease origin hardened
    ```
-   Then update in order: (1) rerun `supabase/migrations/20261202000000_codelegate.sql`, (2) redeploy `codelegate` with `--no-verify-jwt --use-api`, and (3) tell each agent **`update your codelegate skill`** (or **`update your codelegate instructions`**).
+   Then update in order: (1) rerun `supabase/migrations/20261202000000_codelegate.sql`, (2) redeploy `codelegate` with `--no-verify-jwt --use-api`, and (3) for agents not auto-updating via **Skills over MCP** (Claude Pro/Max/Ultra connectors and Claude Code `v2.1.332+`), tell each agent **`update your codelegate skill`** (or **`update your codelegate instructions`**).
 
 ## What agents get
 
@@ -256,7 +269,7 @@ Say these in any connected agent (setup teaches each one these phrases):
 | **check codelegate tasks** | The agent picks up tasks handed to it and reports back |
 | **hand this to GrokBot**, **ask ChatGPT to…** | A task goes to that agent through codelegate with the full context (never via its website). Agents that can't be woken pick it up when you say "check codelegate tasks" there |
 | **delegate the tasks/milestone/job slice to agents with codelegate** | Checks connected hosts and `agent-capacity` (5h/weekly quota headroom), honors any explicit host assignments, balances unpinned slices with disjoint file ownership, shows an allocation table, and dispatches handoffs |
-| **update your codelegate skill** | The agent fetches its latest rules from your server, which match this repo |
+| **update your codelegate skill** | The agent fetches its latest rules from your server, which match this repo (automatic on clients supporting Skills over MCP) |
 
 Agents with the codelegate skill also save findings, decisions and finished work on their own.
 
@@ -323,7 +336,7 @@ codelegate is for people who want handoffs and memory between cloud and desktop 
 ```
 supabase/migrations/   the whole database in one file, safe to rerun
 TODO.md                ideas not built yet
-supabase/functions/    the MCP server (Deno, Supabase Edge Function; includes security.ts)
+supabase/functions/    the MCP server (Deno, Supabase Edge Function; includes security.ts and mcp-skills.ts)
 skills/                each agent's rules and setup texts (the server serves the skills)
 scripts/smoke-test.mjs end-to-end check of a deployed server
 scripts/security-test.mjs unit tests for SSRF, IP, redirect, byte-cap, and MIME checks
