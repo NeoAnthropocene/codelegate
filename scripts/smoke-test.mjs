@@ -61,6 +61,32 @@ const toolTokens = Math.round(JSON.stringify(tl).length / 4)
 check(`agents see 7 tools, no admin (${names.join(', ')})`, names.length === 7 && !names.includes('admin'))
 check(`tool definitions are small (~${toolTokens} tokens)`, toolTokens < 2500)
 
+const initCaps = init.json?.result?.capabilities ?? {}
+check(
+  'initialize advertises io.modelcontextprotocol/skills and resources',
+  !!initCaps.resources && initCaps.extensions?.['io.modelcontextprotocol/skills']?.directoryRead === true,
+  JSON.stringify(initCaps),
+)
+const sl = (await rpc(A, 'skills/list')).json?.result?.skills ?? []
+const codelegateSkill = sl.find((s) => s.uri === 'skill://codelegate/SKILL.md')
+check(
+  'skills/list serves skill://codelegate/SKILL.md with sha256 digest',
+  codelegateSkill?.frontmatter?.name === 'codelegate' &&
+    codelegateSkill?.resources?.[0]?.uri === 'skill://codelegate/SKILL.md' &&
+    /^sha256:[0-9a-f]{64}$/.test(codelegateSkill?.resources?.[0]?.digest ?? ''),
+  JSON.stringify(sl),
+)
+const sg = (await rpc(A, 'skills/get', { uri: 'skill://codelegate/SKILL.md' })).json?.result?.skill
+check('skills/get returns codelegate skill metadata', sg?.uri === 'skill://codelegate/SKILL.md' && sg?.frontmatter?.name === 'codelegate', JSON.stringify(sg))
+const dirRead = (await rpc(A, 'resources/directory/read', { uri: 'skill://codelegate' })).json?.result?.resources ?? []
+check('resources/directory/read lists SKILL.md', dirRead.some((f) => f.uri === 'skill://codelegate/SKILL.md'), JSON.stringify(dirRead))
+const rl = (await rpc(A, 'resources/list')).json?.result?.resources ?? []
+check('resources/list exposes skill://codelegate/SKILL.md', rl.some((f) => f.uri === 'skill://codelegate/SKILL.md'), JSON.stringify(rl))
+const readA = (await rpc(A, 'resources/read', { uri: 'skill://codelegate/SKILL.md' })).json?.result?.contents?.[0]?.text ?? ''
+check('resources/read serves Claude SKILL.md to claude account', readA.startsWith('---\nname: codelegate\n') && readA.includes('Claude (<topic> chat)'), readA.slice(0, 200))
+const readB = (await rpc(B, 'resources/read', { uri: 'skill://codelegate/SKILL.md' })).json?.result?.contents?.[0]?.text ?? ''
+check('resources/read personalizes SKILL.md for non-Claude account', readB.startsWith('---\nname: codelegate\n') && readB.includes('(by: "smoke")'), readB.slice(0, 200))
+
 // wake-up targets: two bots on B; both URLs answer 401, which still proves routing
 // Wake targets must be https; any https URL proves routing (the reply names the bot either way).
 const hook = (n) => (BASE.startsWith('https:') ? `${BASE}/not-a-key-${n}` : `https://example.invalid/not-a-key-${n}`)

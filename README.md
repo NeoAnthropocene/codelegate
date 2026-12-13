@@ -170,7 +170,7 @@ Prefer `Authorization: Bearer <key>` headers for local and IDE clients so keys s
 
 Every agent also needs its standing trigger so it remembers codelegate in fresh chats without you naming it:
 
-- **Claude (`claude.ai`, Desktop, Mobile):** **Customize → Connectors → + → Add custom connector**, name `codelegate`, URL `https://<PROJECT_REF>.supabase.co/functions/v1/codelegate/<claude-main-key>`, leave OAuth fields empty → **Add**. In a new chat, send **`Install your codelegate skill.`** and save the card.
+- **Claude (`claude.ai`, Desktop, Mobile):** **Customize → Connectors → + → Add custom connector**, name `codelegate`, URL `https://<PROJECT_REF>.supabase.co/functions/v1/codelegate/<claude-main-key>`, leave OAuth fields empty → **Add**. On Claude Pro, Max, or Ultra, `codelegate` (`1.5.0+`) serves `skill://codelegate/SKILL.md` directly over MCP (**Skills over MCP**, `io.modelcontextprotocol/skills`), so the skill auto-discovers and auto-updates with the connector. On plans or clients without the beta yet, send **`Install your codelegate skill.`** in a new chat and save the card.
 - **ChatGPT (`chatgpt.com`):** **Settings → Plugins** (or **Apps** / **Connectors**) → add custom MCP server, name `codelegate`, URL `https://<PROJECT_REF>.supabase.co/functions/v1/codelegate/<chatgpt-main-key>`, authentication **`none`** (enable **Developer mode** under advanced settings if hidden). Paste [`skills/chatgpt/CUSTOM-INSTRUCTIONS.md`](skills/chatgpt/CUSTOM-INSTRUCTIONS.md) into **Settings → Personalization → Custom instructions**.
 - **Claude Code:**
   ```bash
@@ -178,7 +178,7 @@ Every agent also needs its standing trigger so it remembers codelegate in fresh 
     https://<PROJECT_REF>.supabase.co/functions/v1/codelegate \
     --header "Authorization: Bearer <claude-code-main-key>"
   ```
-  Copy [`skills/claude/SKILL.md`](skills/claude/SKILL.md) to `~/.claude/skills/codelegate/SKILL.md` (`%USERPROFILE%\.claude\skills\codelegate\SKILL.md` on Windows). Check `/mcp`.
+  Claude Code `v2.1.332+` interactive sessions auto-discover `codelegate:codelegate` over MCP (`/skills`). Only copy [`skills/claude/SKILL.md`](skills/claude/SKILL.md) to `~/.claude/skills/codelegate/SKILL.md` (`%USERPROFILE%\.claude\skills\codelegate\SKILL.md` on Windows) for older versions or headless `claude -p` runs (avoid keeping both installed so `/skills` doesn't duplicate it). Check `/mcp`.
 - **Codex CLI:** export `CODELEGATE_CODEX_KEY="<codex-main-key>"` (raw `cd_...` key only, no `Bearer ` prefix or quotes) before starting Codex, and add to `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows):
   ```toml
   [mcp_servers.codelegate]
@@ -243,6 +243,8 @@ An `admin` tool appears only for admin keys: add agents, rotate keys, register w
 
 When something needs an agent's attention (a task waiting, a result or correction on something it sent, a save it owes), the next reply from any tool ends with one short `codelegate:` line.
 
+The server also publishes each authenticated account's personalized `skill://codelegate/SKILL.md` natively via **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)** and standard MCP `resources/read`.
+
 ## Day to day
 
 Say these in any connected agent (setup teaches each one these phrases):
@@ -289,8 +291,8 @@ Other dials, if you want to go further: keep the skill out of agents that never 
 
 | Agent | Kind | Connects with | Knows the phrases through |
 |---|---|---|---|
-| Claude (web, desktop, mobile) | On demand | Custom connector | The codelegate skill |
-| Claude Code | On demand | `claude mcp add --transport http` (with Bearer header) | The codelegate skill |
+| Claude (web, desktop, mobile) | On demand | Custom connector | Skills over MCP (`skill://codelegate/SKILL.md`), or saved codelegate skill |
+| Claude Code | On demand | `claude mcp add --transport http` (with Bearer header) | Skills over MCP (`skill://codelegate/SKILL.md`), or saved codelegate skill |
 | GrokBot | Wakeable | Custom MCP server (account-wide: every Bot can use it); a webhook routine on the Bot you want woken | Skill on the main Bot, a shared fact for every Bot |
 | ChatGPT | On demand | Custom MCP server (Settings → Plugins or Apps) | A paragraph in custom instructions |
 | Cursor | On demand | MCP settings or `.cursor/mcp.json` | A rules file |

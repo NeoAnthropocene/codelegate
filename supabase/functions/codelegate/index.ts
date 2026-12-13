@@ -6,6 +6,7 @@ import 'jsr:@supabase/functions-js/edge-runtime.d.ts'
 
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server'
 import { accountForKey } from './db.ts'
+import { skillsFor } from './mcp-skills.ts'
 import { registerTools, SERVER_VERSION } from './tools.ts'
 
 const INSTRUCTIONS = `codelegate is the shared desk between the user's AI agents. Agents cannot see each other's chats; anything another agent needs goes here, grouped by workstream.
@@ -41,9 +42,11 @@ Deno.serve(async (req) => {
   if (!key) return unauthorized()
   const me = await accountForKey(key)
   if (!me) return unauthorized()
+  const skills = await skillsFor(me)
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: 'codelegate', version: SERVER_VERSION }, { instructions: INSTRUCTIONS })
     registerTools(server, me)
+    skills.attach(server)
     return server
   }, { responseMode: 'json' })
   return handler.fetch(req)
