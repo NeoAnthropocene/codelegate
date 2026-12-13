@@ -17,10 +17,15 @@ jobs:
         run: |
           if [ ! -f deno.lock ]; then
             deno cache --lock=deno.lock index.ts
-            echo "=== DENO_LOCK_B64_START ==="
-            base64 -w0 deno.lock
-            echo ""
-            echo "=== DENO_LOCK_B64_END ==="
+            B64=$(gzip -9 -c deno.lock | base64 -w0)
+            LEN=${#B64}
+            IDX=0
+            POS=0
+            while [ $POS -lt $LEN ]; do
+              echo "::notice title=DENO_LOCK_${IDX}::${B64:$POS:30000}"
+              IDX=$((IDX + 1))
+              POS=$((POS + 30000))
+            done
           fi
           deno check --frozen index.ts
       - name: Run security unit tests
