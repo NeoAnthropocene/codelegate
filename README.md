@@ -60,7 +60,7 @@ Setup takes about **30 minutes**, often less. You don't need to know Supabase or
 
 **Updating** works the same way: say **"Update codelegate from the repo"**. This repo is the source of truth: the assistant reruns the database file (safe to rerun), redeploys the server, and your agents pick up new rules automatically via Skills over MCP (Claude, Claude Code) or when you say "update your codelegate skill".
 
-## Hardened branch highlights (v1.6.0)
+## Hardened branch highlights (v1.7.0)
 
 What `hardened` adds on top of upstream `main`:
 
@@ -69,8 +69,10 @@ What `hardened` adds on top of upstream `main`:
 - **Multi-host cloud, CLI/IDE & local zero-quota setup:** clean Bearer-header configuration across Claude, Claude Code, Codex CLI, ChatGPT, Antigravity, Cline, OpenCode, Kimi Code CLI, Gemini CLI, VS Code Copilot, Cursor, DeepSeek, and local models (LM Studio, Unsloth Studio, Ollama).
 - **Quota-aware project delegation:** standing Orchestrator/worker rules (`"delegate ... with codelegate"`, `agent-capacity` 5-hour/weekly headroom tracking, explicit host pins winning, disjoint file ownership, and mid-task `partial` handbacks on rate limits).
 - **Native Skills over MCP ([`mcp-skills.ts`](supabase/functions/codelegate/mcp-skills.ts)):** serves per-account `skill://codelegate/SKILL.md` via `io.modelcontextprotocol/skills` (SEP-2640) and standard MCP `resources/read`, verified end-to-end in [`scripts/smoke-test.mjs`](scripts/smoke-test.mjs).
+- **Instant cross-agent vision & inline file reading (`files(action: "read")` + `codelegate://files/{id}`):** returns images (PNG/JPEG/WebP/GIF ≤ 5 MB) as native MCP `{ type: "image" }` vision blocks and UTF-8 text/code files (≤ 1 MB) inline, with signed-URL fallback up to 50 MB so every connected agent can inspect ChatGPT-produced outputs directly.
+- **Opt-in MCP Tasks ([`mcp-tasks.ts`](supabase/functions/codelegate/mcp-tasks.ts), `wait: true` on `handoff`):** implements `io.modelcontextprotocol/tasks` backed by `codelegate.handoffs` (`tasks/get`, `tasks/cancel`, principal-isolated, 15 s poll interval, 60 min TTL cap; legacy clients fall back cleanly to normal queued replies).
 
-See [`TODO.md`](TODO.md) for upcoming `hardened` roadmap items (inline vision/text reading for ChatGPT-produced files and opt-in MCP Tasks handoff auto-resume).
+See [`TODO.md`](TODO.md) for upcoming `hardened` watchlist items (Anthropic `io.modelcontextprotocol/files` once finalized).
 
 ## Clean manual setup (hardened branch)
 
@@ -175,6 +177,15 @@ npx -y supabase@latest functions deploy codelegate --project-ref <PROJECT_REF> -
     where agent not in ('claude', 'chatgpt', 'grok', 'admin');
    ```
 
+   Expected output: `codelegate.set_header_only(...)` returns `void`, so SQL Editor displays an empty cell under `set_header_only` (one blank row per updated account) — that means it succeeded. Verify the active flags with:
+
+   ```sql
+   select name, agent, header_only
+     from codelegate.participants
+    where active
+    order by agent, name;
+   ```
+
 2. Save every returned `cd_...` key in a password manager (raw keys are shown once; only SHA-256 hashes are stored). Keep the `setup` admin key **disconnected from all AI agents**.
 
 3. Run the smoke test (prints `ALL PASSED` and cleans up its temporary test data):
@@ -214,7 +225,7 @@ Every agent also needs its standing trigger so it remembers codelegate in fresh 
     https://<PROJECT_REF>.supabase.co/functions/v1/codelegate \
     --header "Authorization: Bearer <claude-code-main-key>"
   ```
-  Claude Code `v2.1.332+` interactive sessions auto-discover `codelegate:codelegate` over MCP (`/skills`). Only copy [`skills/claude/SKILL.md`](skills/claude/SKILL.md) to `~/.claude/skills/codelegate/SKILL.md` (`%USERPROFILE%\.claude\skills\codelegate\SKILL.md` on Windows) for older versions or headless `claude -p` runs (avoid keeping both installed so `/skills` doesn't duplicate it). Check `/mcp`.
+  Claude Code `v2.1.332+` interactive sessions auto-discover `codelegate:codelegate` over MCP (`/skills`). Only copy [`skills/claude/SKILL.md`](skills/claude/SKILL.md) to `~/.claude/skills/codelegate/SKILL.md` (`%USERPROFILE%\.claude\skills\codelegate\SKILL.md` on Windows) for older versions or headless `claude -p` runs (avoid keeping both installed so `/skills` doesn't duplicate it). Check `/mcp`. If `/mcp` also shows a synced `claude.ai` **Custom connector** alongside your **User** `codelegate` entry, disable it in `/mcp` (or set `"disableClaudeAiConnectors": true` in `~/.claude/settings.json`) so Claude Code stays on its dedicated `claude-code-main` Bearer key and inbox.
 - **Codex CLI:** export `CODELEGATE_CODEX_KEY="<codex-main-key>"` (raw `cd_...` key only, no `Bearer ` prefix or quotes) before starting Codex, and add to `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows):
   ```toml
   [mcp_servers.codelegate]
@@ -222,7 +233,7 @@ Every agent also needs its standing trigger so it remembers codelegate in fresh 
   bearer_token_env_var = "CODELEGATE_CODEX_KEY"
   startup_timeout_sec = 30
   ```
-  *(If GUI/IDE env-var inheritance gives trouble, you can use `http_headers = { "Authorization" = "Bearer <codex-main-key>" }` instead of `bearer_token_env_var`.)* Append the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (with `<me>` set to `Codex`) to `~/.codex/AGENTS.md`. Tip: `/mcp` then `F2` shows connection failure details.
+  *(If GUI/IDE env-var inheritance gives trouble, you can use `http_headers = { "Authorization" = "Bearer <codex-main-key>" }` instead of `bearer_token_env_var`.)* Append the instructions below `---` in [`skills/any-agent/INSTRUCTIONS.md`](skills/any-agent/INSTRUCTIONS.md) (with `<me>` set to `Codex`) to `~/.codex/AGENTS.md`. Tip: `/mcp` then `F2` shows connection failure details. If `/mcp` shows both `codelegate` (**User**) and a synced ChatGPT **Custom connector**, keep the **User** entry (so Codex stays on its dedicated `codex-main` Bearer key and `codex` inbox) and disable synced connectors in `~/.codex/config.toml` with `[features]` + `apps = false` (or disable just that connector with `[apps."<connector-id>"]` + `enabled = false`), then restart Codex.
 - **Antigravity:** open the active `mcp_config.json` via **Settings (`Ctrl+,`) → Customizations → Open MCP Config** (`~/.gemini/config/mcp_config.json`, or `~/.gemini/antigravity/mcp_config.json` on older builds) and add under `"mcpServers"` (must use **`"serverUrl"`**, not `"url"`):
   ```json
   "codelegate": {

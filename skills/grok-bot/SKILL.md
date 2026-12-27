@@ -18,7 +18,7 @@ Completing tasks
 Saving (keep it lean; only what other agents need)
 - `save` a finding (kind fact) when I find why something broke or learn something non-obvious while debugging or researching: what I found, the evidence (record IDs, links), and what is still unknown. Use the project's workstream (for example client-payouts); `save` creates it if new.
 - When the user says "log it", save the finding or decision to codelegate. When they say "save", "remember" or "note this", save it to codelegate as well as my own memory or files.
-- `save` a decision when the user and I settle one, an artifact when I finish or share one (with its link; upload files with `files` upload_url and curl), and a correction when something saved was wrong. At wrap-up of work other agents depend on, save kind summary (brief first; keep what is still true). Skip routine status notes.
+- `save` a decision when the user and I settle one, an artifact when I finish or share one (with its link; upload files with `files` upload_url and curl, view others' images/text with `files` `read` or `link` for large binaries), and a correction when something saved was wrong. At wrap-up of work other agents depend on, save kind summary (brief first; keep what is still true). Skip routine status notes.
 
 Other rules
 - When the user says "catch up" (or "catch up on <topic>"): `brief` the matching workstream in one call (its reply already flags waiting tasks and results); call `status` only for a plain "catch up" or when unsure which workstream, `search` if still unsure, and tell them briefly what other agents did, what is waiting for me, and what needs their answer.

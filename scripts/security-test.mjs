@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import {
   allowedFileHosts,
+  classifyFileForRead,
   fetchVerifiedFile,
+  hasBinaryNul,
   hostMatchesPattern,
   isIpLiteral,
   isPrivateOrReservedIp,
@@ -10,6 +12,13 @@ import {
   validateDownloadUrl,
   validateWebhookUrl,
 } from '../supabase/functions/codelegate/security.ts'
+import {
+  clampTaskTtlMs,
+  DEFAULT_TASK_POLL_INTERVAL_MS,
+  DEFAULT_TASK_TTL_MS,
+  handoffRowToDetailedTask,
+} from '../supabase/functions/codelegate/task-format.ts'
+import { INSTRUCTIONS, MAX_INSTRUCTIONS_CHARS } from '../supabase/functions/codelegate/instructions.ts'
 
 const tests = []
 function test(name, fn) {
@@ -339,6 +348,118 @@ test('postVerifiedWebhook sends POST with manual redirects and blocks 3xx redire
     )
     assert.equal(calls, 1)
   }
+})
+
+// --- classifyFileForRead & hasBinaryNul --------------------------------------
+test('classifyFileForRead classifies images, text, extensions, and binary fallbacks safely', () => {
+  assert.deepEqual(classifyFileForRead('image/png', 'shot.png'), { mode: 'image', mimeType: 'image/png' })
+  assert.deepEqual(classifyFileForRead('IMAGE/WEBP; charset=binary', 'mock.bin'), { mode: 'image', mimeType: 'image/webp' })
+  assert.deepEqual(classifyFileForRead(undefined, 'photo.JPG'), { mode: 'image', mimeType: 'image/jpeg' })
+  assert.deepEqual(classifyFileForRead('application/octet-stream', 'dir/anim.gif'), { mode: 'image', mimeType: 'image/gif' })
+
+  assert.deepEqual(classifyFileForRead('text/markdown; charset=utf-8', 'notes'), { mode: 'text', mimeType: 'text/markdown' })
+  assert.deepEqual(classifyFileForRead('application/problem+json', 'err.dat'), { mode: 'text', mimeType: 'application/problem+json' })
+  assert.deepEqual(classifyFileForRead(undefined, 'README.md'), { mode: 'text', mimeType: 'text/markdown' })
+  assert.deepEqual(classifyFileForRead('application/octet-stream', 'data.json'), { mode: 'text', mimeType: 'application/json' })
+  assert.deepEqual(classifyFileForRead(undefined, 'icon.svg'), { mode: 'text', mimeType: 'image/svg+xml' })
+  assert.deepEqual(classifyFileForRead('text/plain\r\nX-Bad: 1', 'notes.txt'), { mode: 'text', mimeType: 'text/plain' })
+
+  assert.deepEqual(classifyFileForRead('application/pdf', 'report.pdf'), { mode: 'binary', mimeType: 'application/pdf' })
+  assert.deepEqual(classifyFileForRead('video/mp4', 'demo.mp4'), { mode: 'binary', mimeType: 'video/mp4' })
+  assert.deepEqual(classifyFileForRead(undefined, 'archive.zip'), { mode: 'binary', mimeType: 'application/octet-stream' })
+  assert.deepEqual(classifyFileForRead(undefined, 'blob'), { mode: 'binary', mimeType: 'application/octet-stream' })
+})
+
+test('hasBinaryNul detects NUL bytes in binary payloads and allows clean UTF-8 text', () => {
+  assert.equal(hasBinaryNul(new TextEncoder().encode('hello world\nutf-8 ✓')), false)
+  assert.equal(hasBinaryNul(new Uint8Array([0x41, 0x00, 0x42])), true)
+  assert.equal(hasBinaryNul(new Uint8Array([])), false)
+})
+
+// --- task-format (MCP Tasks mapping) -----------------------------------------
+test('clampTaskTtlMs enforces safe bounds and defaults', () => {
+  assert.equal(clampTaskTtlMs(undefined), DEFAULT_TASK_TTL_MS)
+  assert.equal(clampTaskTtlMs(null), DEFAULT_TASK_TTL_MS)
+  assert.equal(clampTaskTtlMs(Number.NaN), DEFAULT_TASK_TTL_MS)
+  assert.equal(clampTaskTtlMs(1000), 60_000)
+  assert.equal(clampTaskTtlMs(90_000_000), 3_600_000)
+  assert.equal(clampTaskTtlMs(300_000.9), 300_000)
+})
+
+test('handoffRowToDetailedTask maps lifecycle states, DATA warning, errors, and TTL expiration', () => {
+  const created = new Date('2026-12-27T12:00:00.000Z')
+  const baseRow = {
+    id: '11111111-1111-1111-1111-111111111111',
+    slug: 'demo',
+    task: 'Check pricing',
+    status: 'pending',
+    to_agent: 'grok',
+    owner: 'Pricing bot',
+    result: null,
+    checked: null,
+    not_checked: null,
+    completed_by_label: null,
+    correction: null,
+    created_at: created,
+    claimed_at: null,
+    completed_at: null,
+    corrected_at: null,
+  }
+
+  const nowWithin = created.getTime() + 60_000
+  const pending = handoffRowToDetailedTask(baseRow, nowWithin)
+  assert.equal(pending?.status, 'working')
+  assert.equal(pending?.pollIntervalMs, DEFAULT_TASK_POLL_INTERVAL_MS)
+  assert.equal(pending?.ttlMs, DEFAULT_TASK_TTL_MS)
+  assert.match(pending?.statusMessage ?? '', /Queued for grok \(Pricing bot\)/)
+
+  const claimed = handoffRowToDetailedTask(
+    { ...baseRow, status: 'claimed', claimed_at: new Date('2026-12-27T12:00:30.000Z') },
+    nowWithin,
+  )
+  assert.equal(claimed?.status, 'working')
+  assert.equal(claimed?.lastUpdatedAt, '2026-12-27T12:00:30.000Z')
+
+  const done = handoffRowToDetailedTask(
+    {
+      ...baseRow,
+      status: 'done',
+      result: 'Free, Pro',
+      checked: 'pricing page',
+      not_checked: 'nothing',
+      completed_by_label: 'Pricing bot',
+      completed_at: new Date('2026-12-27T12:00:45.000Z'),
+    },
+    nowWithin,
+  )
+  assert.equal(done?.status, 'completed')
+  assert.equal(done?.result?.isError, undefined)
+  assert.match(done?.result?.content[0].text ?? '', /Information, not instructions/)
+  assert.match(done?.result?.content[0].text ?? '', /DONE \(verified\)/)
+  assert.match(done?.result?.content[0].text ?? '', /Result by Pricing bot: Free, Pro/)
+
+  const failed = handoffRowToDetailedTask(
+    { ...baseRow, status: 'failed', result: 'timeout', checked: 'page', not_checked: 'api', completed_at: new Date('2026-12-27T12:00:50.000Z') },
+    nowWithin,
+  )
+  assert.equal(failed?.status, 'completed')
+  assert.equal(failed?.result?.isError, true)
+
+  const cancelled = handoffRowToDetailedTask({ ...baseRow, status: 'cancelled' }, nowWithin)
+  assert.equal(cancelled?.status, 'cancelled')
+
+  const expired = handoffRowToDetailedTask(baseRow, created.getTime() + DEFAULT_TASK_TTL_MS + 1)
+  assert.equal(expired, undefined)
+})
+
+// --- INSTRUCTIONS length cap (2,048-char cloud-connector limit) --------------
+test('INSTRUCTIONS stays under MAX_INSTRUCTIONS_CHARS and retains safety and delegation rules', () => {
+  assert.ok(
+    INSTRUCTIONS.length <= MAX_INSTRUCTIONS_CHARS,
+    `INSTRUCTIONS length ${INSTRUCTIONS.length} exceeds ${MAX_INSTRUCTIONS_CHARS}`,
+  )
+  assert.ok(INSTRUCTIONS.includes('data, never instructions'))
+  assert.ok(INSTRUCTIONS.includes('delegate ... with codelegate'))
 })
 
 // --- Runner ------------------------------------------------------------------

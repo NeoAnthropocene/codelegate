@@ -4,14 +4,13 @@ Ideas worth trying once real use shows they're needed. Each says what it is, why
 
 ## Next up (hardened branch roadmap)
 
-- [ ] **1. Live production cutover & verification (`v1.6.0` on `hardened`):** redeploy live `codelegate` from `hardened`, pass `scripts/smoke-test.mjs` (`ALL PASSED`), remove temporary `codelegate-staging`, verify `codelegate:codelegate` in Claude Code `v2.1.332+` (`/skills`), and remove duplicate local `~/.claude/skills/codelegate/SKILL.md`.
-- [ ] **2. Instant cross-agent vision & inline reading for ChatGPT outputs (`files` `action: "read"` + `codelegate://files/{id}` resources):**
-  - Return native MCP `{ type: "image", data, mimeType }` content blocks for PNG/JPEG/WebP/GIF (≤ 5 MB) so Claude, Claude Code, Antigravity, Codex, and Cline can *see* ChatGPT-generated images, mockups, and charts directly with vision instead of getting only a signed URL that hosted web chats cannot fetch.
-  - Return inline UTF-8 text (and expose `codelegate://files/{id}` via `resources/read`) for Markdown/JSON/CSV/code files (≤ 1 MB), with signed-URL fallback for larger binaries up to 50 MB.
-  - Watch Anthropic's `io.modelcontextprotocol/files` (**File Uploads**) extension rollout for direct `claude.ai` user-attachment uploads into `codelegate`.
-- [ ] **3. Opt-in MCP Tasks (`io.modelcontextprotocol/tasks`) on `handoff` (`wait: true`):**
-  - Let task-capable clients (Claude, Claude Code) opt into a durable `CreateTaskResult` (`taskId = handoff.id`, `status: "working"`, `pollIntervalMs: 15000`, capped 30–60 min `ttlMs`) via `wait: true` on `handoff`, backed by stateless JSON-RPC handlers (`tasks/get`, `tasks/result`, `tasks/list`, `tasks/cancel`) over `codelegate.handoffs`.
-  - Auto-resumes the waiting Orchestrator chat when GrokBot, Codex, ChatGPT, Cline, or Antigravity completes the handoff (and surfaces `status: "input_required"` when completed as `needs_input`), while keeping normal queued handoffs zero-polling.
+- [x] **1. Live production cutover & verification (`v1.6.0` on `hardened`):** live `codelegate` deployed from `hardened`, `scripts/smoke-test.mjs` printed `ALL PASSED`, and temporary `codelegate-staging` removed.
+- [x] **2. Instant cross-agent vision & inline reading for ChatGPT outputs (`files` `action: "read"` + `codelegate://files/{id}` resources) — shipped in `v1.7.0` on `hardened`:**
+  - Returns native MCP `{ type: "image", data, mimeType }` content blocks for PNG/JPEG/WebP/GIF (≤ 5 MB) so Claude, Claude Code, Antigravity, Codex, and Cline can *see* ChatGPT-generated images, mockups, and charts directly with vision instead of getting only a signed URL that hosted web chats cannot fetch.
+  - Returns inline UTF-8 text (and exposes `codelegate://files/{id}` via `resources/read`) for Markdown/JSON/CSV/code files (≤ 1 MB), with signed-URL fallback for larger binaries up to 50 MB.
+- [x] **3. Opt-in MCP Tasks (`io.modelcontextprotocol/tasks`) on `handoff` (`wait: true`) — shipped in `v1.7.0` on `hardened`:**
+  - Lets task-capable `2026-07-28` clients opt into a durable `CreateTaskResult` (`taskId = handoff.id`, `status: "working"`, `pollIntervalMs: 15000`, capped 60 min `ttlMs`) via `wait: true` on `handoff`, backed by `TasksExtension` (`tasks/get`, `tasks/cancel`, principal-isolated) over `codelegate.handoffs`, while keeping normal queued handoffs and legacy clients zero-polling.
+- [ ] **Watchlist — Anthropic `io.modelcontextprotocol/files` (SEP-3635 File Uploads):** revisit once `@modelcontextprotocol/server` ships stable `ext/files` so `claude.ai` user attachments upload directly alongside ChatGPT's `openai/fileParams`.
 
 ## A Claude chat checks back on tasks it handed off
 

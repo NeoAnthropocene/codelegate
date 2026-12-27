@@ -368,3 +368,103 @@ export async function postVerifiedWebhook(
   }
   return { ok: res.ok, status: res.status }
 }
+
+export const MAX_IMAGE_READ_BYTES = 5 * 1024 * 1024
+export const MAX_TEXT_READ_BYTES = 1 * 1024 * 1024
+export const MAX_RESOURCE_READ_BYTES = 5 * 1024 * 1024
+
+export type FileReadMode = 'image' | 'text' | 'binary'
+
+const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const IMAGE_EXT_MIMES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
+const TEXT_MIMES = new Set([
+  'application/json',
+  'application/xml',
+  'application/javascript',
+  'application/typescript',
+  'application/x-javascript',
+  'application/yaml',
+  'application/x-yaml',
+  'application/toml',
+  'application/sql',
+  'application/xhtml+xml',
+  'image/svg+xml',
+])
+const TEXT_EXT_MIMES: Record<string, string> = {
+  '.md': 'text/markdown',
+  '.txt': 'text/plain',
+  '.json': 'application/json',
+  '.jsonl': 'text/plain',
+  '.yaml': 'text/plain',
+  '.yml': 'text/plain',
+  '.toml': 'text/plain',
+  '.csv': 'text/csv',
+  '.tsv': 'text/plain',
+  '.xml': 'application/xml',
+  '.html': 'text/html',
+  '.css': 'text/plain',
+  '.js': 'text/plain',
+  '.mjs': 'text/plain',
+  '.cjs': 'text/plain',
+  '.ts': 'text/plain',
+  '.tsx': 'text/plain',
+  '.jsx': 'text/plain',
+  '.py': 'text/plain',
+  '.sql': 'text/plain',
+  '.sh': 'text/plain',
+  '.ps1': 'text/plain',
+  '.rs': 'text/plain',
+  '.go': 'text/plain',
+  '.java': 'text/plain',
+  '.c': 'text/plain',
+  '.h': 'text/plain',
+  '.cpp': 'text/plain',
+  '.rb': 'text/plain',
+  '.php': 'text/plain',
+  '.ini': 'text/plain',
+  '.log': 'text/plain',
+  '.svg': 'image/svg+xml',
+}
+
+function fileExtension(filename: string): string {
+  const base = filename.split(/[\\/]/).pop() ?? filename
+  const dot = base.lastIndexOf('.')
+  return dot > 0 ? base.slice(dot).toLowerCase() : ''
+}
+
+export function classifyFileForRead(contentType: string | undefined, filename: string): { mode: FileReadMode; mimeType: string } {
+  const normalized = sanitizeContentType(contentType)
+  const ext = fileExtension(filename)
+
+  if (normalized && IMAGE_MIMES.has(normalized)) {
+    return { mode: 'image', mimeType: normalized }
+  }
+  if ((!normalized || normalized === 'application/octet-stream') && ext in IMAGE_EXT_MIMES) {
+    return { mode: 'image', mimeType: IMAGE_EXT_MIMES[ext] }
+  }
+  if (
+    normalized &&
+    (normalized.startsWith('text/') || TEXT_MIMES.has(normalized) || normalized.endsWith('+json') || normalized.endsWith('+xml'))
+  ) {
+    return { mode: 'text', mimeType: normalized }
+  }
+  if ((!normalized || normalized === 'application/octet-stream') && ext in TEXT_EXT_MIMES) {
+    return { mode: 'text', mimeType: TEXT_EXT_MIMES[ext] }
+  }
+  return { mode: 'binary', mimeType: normalized ?? 'application/octet-stream' }
+}
+
+export function hasBinaryNul(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 8192)
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0) return true
+  }
+  return false
+}
+

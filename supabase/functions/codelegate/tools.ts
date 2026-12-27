@@ -1,8 +1,27 @@
-import { McpServer } from '@modelcontextprotocol/server'
+import {
+  McpServer,
+  ProtocolError,
+  ProtocolErrorCode,
+  ResourceNotFoundError,
+  ResourceTemplate,
+  type ServerContext,
+} from '@modelcontextprotocol/server'
+import { declaresTasksExtension, type TasksExtension, type TaskToolResult } from '@modelcontextprotocol/server/ext/tasks'
 import { z } from 'zod'
-import { decodeBase64 } from '@std/encoding/base64'
+import { decodeBase64, encodeBase64 } from '@std/encoding/base64'
 import { type Me, sql } from './db.ts'
-import { postVerifiedWebhook, fetchVerifiedFile, sanitizeContentType, validateWebhookUrl } from './security.ts'
+import { DEFAULT_TASK_POLL_INTERVAL_MS, DEFAULT_TASK_TTL_MS } from './mcp-tasks.ts'
+import {
+  classifyFileForRead,
+  fetchVerifiedFile,
+  hasBinaryNul,
+  MAX_IMAGE_READ_BYTES,
+  MAX_RESOURCE_READ_BYTES,
+  MAX_TEXT_READ_BYTES,
+  postVerifiedWebhook,
+  sanitizeContentType,
+  validateWebhookUrl,
+} from './security.ts'
 import { bucket, safeName } from './storage.ts'
 import { SKILLS } from './skills.ts'
 
@@ -27,7 +46,7 @@ const ENTRY_PREVIEW = 400
 // Bump SERVER_VERSION on every release. Bump SCHEMA_VERSION (and codelegate.schema_version() in the
 // database file) when the server needs something new in the database; until the database file is run
 // again, every reply carries a notice saying so, and nothing else changes.
-export const SERVER_VERSION = '1.6.0'
+export const SERVER_VERSION = '1.7.0'
 const SCHEMA_VERSION = 3
 let dbSchema = 0
 async function schemaBehind(): Promise<boolean> {
@@ -42,7 +61,8 @@ async function schemaBehind(): Promise<boolean> {
 const UPDATE_DB = `codelegate needs a database update (server ${SERVER_VERSION} expects database version ${SCHEMA_VERSION}): ` +
   'tell the user to ask an assistant with Supabase access to run the database file again (SETUP.md, Updating). Existing data is kept.'
 
-type R = { content: { type: 'text'; text: string }[]; isError?: boolean }
+type ToolContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+type R = { content: ToolContent[]; isError?: boolean }
 const ok = (t: string): R => ({ content: [{ type: 'text', text: t }] })
 const fail = (t: string): R => ({ content: [{ type: 'text', text: t }], isError: true })
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s)
@@ -185,24 +205,27 @@ async function notices(me: Me, tool: string, action?: string): Promise<string | 
 }
 
 // ---------------------------------------------------------------------------
-export function registerTools(server: McpServer, me: Me) {
+export function registerTools(server: McpServer, me: Me, tasks?: TasksExtension) {
   // deno-lint-ignore no-explicit-any
-  const tool = (name: string, config: any, cb: (args: any) => Promise<R>) =>
+  const tool = (name: string, config: any, cb: (args: any, ctx: ServerContext) => Promise<R | TaskToolResult>) =>
     // deno-lint-ignore no-explicit-any
-    (server as any).registerTool(name, config, async (args: any) => {
-      let result: R
+    (server as any).registerTool(name, config, async (args: any, ctx: ServerContext) => {
+      let result: R | TaskToolResult
       try {
-        result = await cb(args)
+        result = await cb(args, ctx)
       } catch (e) {
         // An old database is the usual cause of a failing query after an upgrade: say so plainly.
         if (await schemaBehind()) return fail(UPDATE_DB)
         throw e
       }
-      try {
-        const n = await notices(me, name, args?.action)
-        if (n) result.content.push({ type: 'text', text: n })
-      } catch (e) {
-        console.error('notices failed', e)
+      // Never push a text notice onto a CreateTaskResult (it has no content array).
+      if ((result as { resultType?: unknown }).resultType !== 'task' && Array.isArray((result as R).content)) {
+        try {
+          const n = await notices(me, name, args?.action)
+          if (n) (result as R).content.push({ type: 'text', text: n })
+        } catch (e) {
+          console.error('notices failed', e)
+        }
       }
       return result
     })
@@ -341,7 +364,7 @@ export function registerTools(server: McpServer, me: Me) {
     {
       description:
         'Give another agent a task. It cannot see your chat: put the goal, constraints, links, what is done and what "done" means in context. ' +
-        'Name owner when you know which bot or chat holds the answer. urgent wakes that bot now (costs it a run); use only when the user wants it now.',
+        'Name owner when you know which bot or chat holds the answer. urgent wakes that bot now (costs it a run); use only when the user wants it now. wait: true returns a trackable MCP task handle on supported clients.',
       inputSchema: z.object({
         workstream: wsSlug,
         to_agent: agentName,
@@ -350,10 +373,11 @@ export function registerTools(server: McpServer, me: Me) {
         owner: z.string().max(120).optional(),
         to_account: z.string().optional().describe('A specific account name; default any account of to_agent'),
         urgent: z.boolean().default(false),
+        wait: z.boolean().default(false).describe('Track as MCP task (auto-resume on task-capable clients)'),
         by,
       }),
     },
-    async ({ workstream, to_agent, task, context, owner, to_account, urgent, by }) => {
+    async ({ workstream, to_agent, task, context, owner, to_account, urgent, wait, by }, ctx) => {
       if (!(await allowRate(me.id, 'write'))) return fail('Rate limit exceeded: too many writes. Try again in a minute.')
       let target: string | null = null
       if (to_account) {
@@ -378,6 +402,13 @@ export function registerTools(server: McpServer, me: Me) {
         })
         if (w.startsWith('woke')) note = `Woken now (${w}).`
         else if (w) note = `Queued; not woken (${w}).`
+      }
+      if (wait && tasks && declaresTasksExtension(ctx)) {
+        return await tasks.create(ctx, {
+          ttlMs: DEFAULT_TASK_TTL_MS,
+          pollIntervalMs: DEFAULT_TASK_POLL_INTERVAL_MS,
+          context: { handoffId: h[0].id, note },
+        })
       }
       return ok(`Task ${h[0].id} for ${to_account ?? to_agent}. ${note}`)
     },
@@ -527,14 +558,15 @@ export function registerTools(server: McpServer, me: Me) {
   )
 
   // ----- files --------------------------------------------------------------
+  const FILE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   tool(
     'files',
     {
       description:
-        'Share files (up to 50 MB). upload: pass the file itself in file (ChatGPT: images you generated or files in the chat), or a small file (≤2.5 MB) as base64. ' +
-        'upload_url (only with a shell and internet, e.g. Claude Code, GrokBot): a link to PUT a file with curl. list: files in a workstream. link: a temporary download link.',
+        'Share files (up to 50 MB). upload: pass file (ChatGPT images/files) or base64 (≤2.5 MB). ' +
+        'upload_url (shell+internet only): PUT link. list: workstream files. read: view image (≤5 MB) or text (≤1 MB) inline, else signed link. link: temporary download link.',
       inputSchema: z.object({
-        action: z.enum(['upload_url', 'upload', 'list', 'link']),
+        action: z.enum(['upload_url', 'upload', 'list', 'link', 'read']),
         workstream: wsSlug.optional(),
         filename: z.string().min(1).max(200).optional(),
         content_type: z.string().max(120).optional(),
@@ -561,6 +593,52 @@ export function registerTools(server: McpServer, me: Me) {
         const { data, error } = await bucket().createSignedUrl(f[0].path, a.minutes * 60, { download: f[0].filename })
         if (error || !data) return fail(`Could not sign a link (has the upload arrived?): ${error?.message ?? ''}`)
         return ok(`${f[0].filename} (link valid ${a.minutes} min):\n${data.signedUrl}`)
+      }
+      if (a.action === 'read') {
+        if (!a.id) return fail('id is required.')
+        const f = await sql<{
+          path: string; filename: string; content_type: string | null; note: string | null
+          slug: string; sender: string; size: string | number | null; arrived: boolean; created_at: Date
+        }[]>`
+          select f.path, f.filename, f.content_type, f.note, w.slug, p.name as sender,
+                 (o.metadata->>'size')::bigint as size, o.id is not null as arrived, f.created_at
+            from codelegate.files f
+            join codelegate.workstreams w on w.id = f.workstream_id
+            join codelegate.participants p on p.id = f.participant_id
+            left join storage.objects o on o.bucket_id = 'codelegate-files' and o.name = f.path
+           where f.id = ${a.id}`
+        if (!f[0]) return fail('No such file.')
+        if (!f[0].arrived) return fail('Upload has not arrived yet.')
+        const { mode, mimeType } = classifyFileForRead(f[0].content_type ?? undefined, f[0].filename)
+        const knownSize = f[0].size !== null ? Number(f[0].size) : null
+        const fallbackLink = async (reason: string): Promise<R> => {
+          const { data, error } = await bucket().createSignedUrl(f[0].path, a.minutes * 60, { download: f[0].filename })
+          if (error || !data) return fail(`${reason} Could not sign a link: ${error?.message ?? ''}`)
+          return ok(
+            `${DATA}\n\n${f[0].filename} (${mimeType}${knownSize !== null ? `, ${knownSize} bytes` : ''}) by ${f[0].sender} [${f[0].slug}], ${iso(f[0].created_at)}` +
+              `${f[0].note ? `\nNote: ${f[0].note}` : ''}\n${reason}\nDownload link (valid ${a.minutes} min):\n${data.signedUrl}`,
+          )
+        }
+        if (mode === 'binary') return await fallbackLink('Binary file cannot be shown inline.')
+        if (mode === 'image' && knownSize !== null && knownSize > MAX_IMAGE_READ_BYTES) {
+          return await fallbackLink('Image exceeds 5 MB inline limit.')
+        }
+        if (mode === 'text' && knownSize !== null && knownSize > MAX_TEXT_READ_BYTES) {
+          return await fallbackLink('Text file exceeds 1 MB inline limit.')
+        }
+        const { data: blob, error } = await bucket().download(f[0].path)
+        if (error || !blob) return fail(`Could not download file: ${error?.message ?? ''}`)
+        if (mode === 'image' && blob.size > MAX_IMAGE_READ_BYTES) return await fallbackLink('Image exceeds 5 MB inline limit.')
+        if (mode === 'text' && blob.size > MAX_TEXT_READ_BYTES) return await fallbackLink('Text file exceeds 1 MB inline limit.')
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        const header = `${DATA}\n\n${f[0].filename} (${mimeType}, ${bytes.length} bytes) by ${f[0].sender} [${f[0].slug}], ${iso(f[0].created_at)}` +
+          `${f[0].note ? `\nNote: ${f[0].note}` : ''}\nResource: codelegate://files/${a.id}`
+        if (mode === 'image') {
+          return { content: [{ type: 'text', text: header }, { type: 'image', data: encodeBase64(bytes), mimeType }] }
+        }
+        if (hasBinaryNul(bytes)) return await fallbackLink('File contains binary bytes and cannot be shown as UTF-8 text.')
+        const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+        return ok(`${header}\n\n${text}`)
       }
       if (!a.workstream) return fail('workstream is required.')
       const cleanupOrphanFiles = () =>
@@ -643,6 +721,59 @@ export function registerTools(server: McpServer, me: Me) {
       }
       await record()
       return ok(`Uploaded ${a.filename} (${bytes.length} bytes) as file ${f[0].id}.`)
+    },
+  )
+
+  server.registerResource(
+    'codelegate-files',
+    new ResourceTemplate('codelegate://files/{id}', {
+      list: async () => {
+        const rows = await sql<{
+          id: string; filename: string; content_type: string | null; note: string | null; size: string | number | null
+        }[]>`
+          select f.id, f.filename, f.content_type, f.note, (o.metadata->>'size')::bigint as size
+            from codelegate.files f
+            join storage.objects o on o.bucket_id = 'codelegate-files' and o.name = f.path
+           order by f.created_at desc limit 50`
+        return {
+          resources: rows.map((r) => ({
+            uri: `codelegate://files/${r.id}`,
+            name: r.filename,
+            mimeType: classifyFileForRead(r.content_type ?? undefined, r.filename).mimeType,
+            ...(r.size !== null ? { size: Number(r.size) } : {}),
+            ...(r.note ? { description: cut(r.note, 200) } : {}),
+          })),
+        }
+      },
+    }),
+    { description: 'Shared codelegate files (images ≤ 5 MB, text ≤ 1 MB)' },
+    async (uri, vars) => {
+      const rawId = Array.isArray(vars.id) ? vars.id[0] : vars.id
+      if (!rawId || !FILE_UUID_RE.test(rawId)) throw new ResourceNotFoundError(uri.href)
+      const f = await sql<{
+        path: string; filename: string; content_type: string | null; size: string | number | null; arrived: boolean
+      }[]>`
+        select f.path, f.filename, f.content_type, (o.metadata->>'size')::bigint as size, o.id is not null as arrived
+          from codelegate.files f
+          left join storage.objects o on o.bucket_id = 'codelegate-files' and o.name = f.path
+         where f.id = ${rawId}`
+      if (!f[0] || !f[0].arrived) throw new ResourceNotFoundError(uri.href)
+      const { mode, mimeType } = classifyFileForRead(f[0].content_type ?? undefined, f[0].filename)
+      const maxBytes = mode === 'text' ? MAX_TEXT_READ_BYTES : MAX_RESOURCE_READ_BYTES
+      const knownSize = f[0].size !== null ? Number(f[0].size) : null
+      if (knownSize !== null && knownSize > maxBytes) {
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'File exceeds inline resource limit; use files(action: "link", id).')
+      }
+      const { data: blob, error } = await bucket().download(f[0].path)
+      if (error || !blob) throw new ResourceNotFoundError(uri.href)
+      if (blob.size > maxBytes) {
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'File exceeds inline resource limit; use files(action: "link", id).')
+      }
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      if (mode === 'text' && !hasBinaryNul(bytes)) {
+        return { contents: [{ uri: uri.href, mimeType, text: new TextDecoder('utf-8', { fatal: false }).decode(bytes) }] }
+      }
+      return { contents: [{ uri: uri.href, mimeType, blob: encodeBase64(bytes) }] }
     },
   )
 

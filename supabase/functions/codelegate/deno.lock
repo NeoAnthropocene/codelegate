@@ -2,8 +2,8 @@
   "version": "5",
   "specifiers": {
     "jsr:@std/encoding@1.0.11": "1.0.11",
-    "jsr:@supabase/functions-js@*": "2.120.0",
-    "npm:@modelcontextprotocol/server@2.4.0": "2.4.0",
+    "jsr:@supabase/functions-js@*": "2.121.0",
+    "npm:@modelcontextprotocol/server@2.6.0": "2.6.0",
     "npm:@supabase/supabase-js@2.120.0": "2.120.0",
     "npm:openai@^4.52.5": "4.104.0_zod@4.3.6",
     "npm:postgres@3.4.10": "3.4.10",
@@ -13,26 +13,30 @@
     "@std/encoding@1.0.11": {
       "integrity": "e7cef2f0b3153bccc17431e7c864a1de03a4b6d9647389c43e08aaa775d37385"
     },
-    "@supabase/functions-js@2.120.0": {
-      "integrity": "9f2e31254f19a342a5e34158d09ea5660a3b17a1ef4fc050742fdbe0b63dd489",
+    "@supabase/functions-js@2.121.0": {
+      "integrity": "3a8a14a3b0eca204367e674c10b834e6f884c02a98f1d37cdcf25b14ef879306",
       "dependencies": [
         "npm:openai"
       ]
     }
   },
   "npm": {
-    "@modelcontextprotocol/core@2.4.0": {
-      "integrity": "sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q==",
+    "@modelcontextprotocol/core@2.6.0": {
+      "integrity": "sha512-FQ6rdYfD52Nn+wQCUYi+QpHNvFfiBobEcWyUYsWCo4gbmwHoaDwaTTjRQccRW7d4MtfQgdG1JlNlkGh5OzR5bA==",
       "dependencies": [
         "zod"
       ]
     },
-    "@modelcontextprotocol/server@2.4.0": {
-      "integrity": "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q==",
+    "@modelcontextprotocol/server@2.6.0": {
+      "integrity": "sha512-pNAHpwuJ7EhB70XxG3EQOiRSe7/LMA70OaHzK38xnoUaSl/tVxTlqE2OR3fHDcwJsPyS6wNqLMlT4pvWiG7iFg==",
       "dependencies": [
         "@modelcontextprotocol/core",
+        "@opentelemetry/api",
         "zod"
       ]
+    },
+    "@opentelemetry/api@1.9.1": {
+      "integrity": "sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q=="
     },
     "@supabase/auth-js@2.120.0": {
       "integrity": "sha512-gORJ9uYl2pmREaLi54wGWeFisPibvbYPEzMrzH1DKbdGBDiDRJ1Us0nVGkwCBQ9xt24ETD5TO+3tjKHaVNd2Gg==",
@@ -301,7 +305,7 @@
   "workspace": {
     "dependencies": [
       "jsr:@std/encoding@1.0.11",
-      "npm:@modelcontextprotocol/server@2.4.0",
+      "npm:@modelcontextprotocol/server@2.6.0",
       "npm:@supabase/supabase-js@2.120.0",
       "npm:postgres@3.4.10",
       "npm:zod@4.3.6"

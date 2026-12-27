@@ -52,6 +52,34 @@ async function callBearer(key, name, args = {}) {
   const res = r.json?.result
   return { ok: r.status === 200 && !!res && !res.isError, text: res?.content?.map((c) => c.text).join('\n') ?? JSON.stringify(r.json) }
 }
+async function callRaw(key, name, args = {}) {
+  const r = await rpc(key, 'tools/call', { name, arguments: args })
+  const res = r.json?.result
+  return { ok: r.status === 200 && !!res && !res.isError, content: res?.content ?? [], text: res?.content?.map((c) => c.text).filter(Boolean).join('\n') ?? JSON.stringify(r.json), json: r.json }
+}
+async function rpcModern(key, method, params = {}, withTasks = true) {
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'smoke-modern', version: '1' },
+    'io.modelcontextprotocol/clientCapabilities': withTasks ? { extensions: { 'io.modelcontextprotocol/tasks': {} } } : {},
+  }
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'MCP-Protocol-Version': '2026-07-28',
+    'MCP-Method': method,
+  }
+  const targetName = method === 'resources/read' ? params.uri : method.startsWith('tasks/') ? params.taskId : params.name
+  if (typeof targetName === 'string') headers['MCP-Name'] = targetName
+  const res = await fetch(`${BASE}/${key}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params: { ...params, _meta: meta } }),
+  })
+  const raw = await res.text()
+  const body = raw.startsWith('{') ? raw : raw.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).pop()
+  return { status: res.status, json: body ? JSON.parse(body) : null }
+}
 function check(label, cond, detail = '') {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}${!cond && detail ? `\n      ${detail.slice(0, 500)}` : ''}`)
   if (!cond) failures++
@@ -201,6 +229,79 @@ r = await call(B, 'task', { action: 'claim', id: hf })
 check('a forwarded task can be claimed again, with the note in its context', r.ok && r.text.includes('Forwarded by') && r.text.includes('Owner: Project bot'), r.text)
 await call(B, 'task', { action: 'complete', id: hf, outcome: 'failed', result: 'test', checked: 'test', not_checked: 'nothing' })
 
+// --- MCP Tasks (io.modelcontextprotocol/tasks, 2026-07-28) --------------------
+const disc = await rpcModern(A, 'server/discover')
+const discCaps = disc.json?.result?.capabilities ?? {}
+check(
+  'server/discover advertises 2026-07-28, tasks, and skills extensions',
+  disc.status === 200 &&
+    disc.json?.result?.supportedVersions?.includes('2026-07-28') &&
+    !!discCaps.extensions?.['io.modelcontextprotocol/tasks'] &&
+    !!discCaps.extensions?.['io.modelcontextprotocol/skills'],
+  JSON.stringify(disc.json),
+)
+r = await call(A, 'handoff', { workstream: WS, to_agent: BAGENT, task: 'Legacy wait fallback', context: CTX, wait: true })
+const hLegacy = uuidIn(r.text)
+check('handoff wait:true on legacy 2025-06-18 falls back to normal queued reply', r.ok && r.text.includes('Queued'), r.text)
+if (hLegacy) {
+  await call(B, 'task', { action: 'claim', id: hLegacy })
+  await call(B, 'task', { action: 'complete', id: hLegacy, outcome: 'done', result: 'ok', checked: 'test', not_checked: 'nothing' })
+  await call(A, 'task', { action: 'list', scope: 'sent' })
+}
+const noTaskCap = await rpcModern(A, 'tools/call', { name: 'handoff', arguments: { workstream: WS, to_agent: BAGENT, task: 'No cap fallback', context: CTX, wait: true } }, false)
+const noTaskCapText = noTaskCap.json?.result?.content?.map((c) => c.text).join('\n') ?? ''
+const hNoCap = uuidIn(noTaskCapText)
+check('handoff wait:true on 2026-07-28 without tasks capability falls back cleanly', noTaskCap.status === 200 && noTaskCapText.includes('Queued'), JSON.stringify(noTaskCap.json))
+if (hNoCap) {
+  await call(B, 'task', { action: 'claim', id: hNoCap })
+  await call(B, 'task', { action: 'complete', id: hNoCap, outcome: 'done', result: 'ok', checked: 'test', not_checked: 'nothing' })
+  await call(A, 'task', { action: 'list', scope: 'sent' })
+}
+const taskStart = await rpcModern(A, 'tools/call', { name: 'handoff', arguments: { workstream: WS, to_agent: BAGENT, task: 'Waited MCP task', context: CTX, wait: true } }, true)
+const t1 = taskStart.json?.result?.taskId
+check(
+  'handoff wait:true returns CreateTaskResult on task-capable 2026-07-28 client',
+  taskStart.status === 200 &&
+    taskStart.json?.result?.resultType === 'task' &&
+    !!uuidIn(t1 ?? '') &&
+    taskStart.json?.result?.status === 'working' &&
+    taskStart.json?.result?.pollIntervalMs === 15000 &&
+    taskStart.json?.result?.ttlMs === 3600000,
+  JSON.stringify(taskStart.json),
+)
+const t1GetA = await rpcModern(A, 'tasks/get', { taskId: t1 })
+check('tasks/get by sender returns working task', t1GetA.json?.result?.resultType === 'complete' && t1GetA.json?.result?.status === 'working', JSON.stringify(t1GetA.json))
+const t1GetB = await rpcModern(B, 'tasks/get', { taskId: t1 })
+check('tasks/get by foreign account returns -32602', t1GetB.json?.error?.code === -32602, JSON.stringify(t1GetB.json))
+await call(B, 'task', { action: 'claim', id: t1 })
+await call(B, 'task', { action: 'complete', id: t1, outcome: 'done', result: 'MCP task result verified', checked: 'pricing page', not_checked: 'nothing', by: 'Task worker' })
+const t1Done = await rpcModern(A, 'tasks/get', { taskId: t1 })
+const t1Text = t1Done.json?.result?.result?.content?.[0]?.text ?? ''
+check(
+  'tasks/get returns completed handoff result after worker finishes',
+  t1Done.json?.result?.status === 'completed' && t1Text.includes('DONE (verified)') && t1Text.includes('MCP task result verified'),
+  JSON.stringify(t1Done.json),
+)
+r = await call(A, 'save', { workstream: WS, kind: 'fact', text: 'check updates cleared after tasks/get' })
+check('tasks/get clears sender_seen_at so no duplicate update notice fires', r.ok && !r.text.includes('updates on'), r.text)
+const task2Start = await rpcModern(A, 'tools/call', { name: 'handoff', arguments: { workstream: WS, to_agent: BAGENT, task: 'Cancel me', context: CTX, wait: true } }, true)
+const t2 = task2Start.json?.result?.taskId
+const t2CancelB = await rpcModern(B, 'tasks/cancel', { taskId: t2 })
+check('tasks/cancel by foreign account returns -32602', t2CancelB.json?.error?.code === -32602, JSON.stringify(t2CancelB.json))
+const t2CancelA = await rpcModern(A, 'tasks/cancel', { taskId: t2 })
+check('tasks/cancel by sender succeeds', t2CancelA.json?.result?.resultType === 'complete', JSON.stringify(t2CancelA.json))
+const t2After = await rpcModern(A, 'tasks/get', { taskId: t2 })
+check('cancelled task reports status cancelled', t2After.json?.result?.status === 'cancelled', JSON.stringify(t2After.json))
+r = await call(B, 'task', { action: 'claim', id: t2 })
+check('cancelled MCP task cannot be claimed', !r.ok, r.text)
+
+// --- missing file/resource checks (run with or without SKIP_FILES) -----------
+const missingId = '00000000-0000-0000-0000-000000000000'
+r = await call(A, 'files', { action: 'read', id: missingId })
+check('files read missing id returns error', !r.ok && r.text.includes('No such file'), r.text)
+const missingRes = await rpc(A, 'resources/read', { uri: `codelegate://files/${missingId}` })
+check('resources/read missing codelegate://files/{id} returns JSON-RPC error', !!missingRes.json?.error, JSON.stringify(missingRes.json))
+
 // --- files (skipped with SKIP_FILES=1: a server run locally has no Supabase Storage) ------
 if (!process.env.SKIP_FILES) {
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
@@ -219,11 +320,32 @@ if (dl) {
   check('files upload with a file object fetches it', r.ok && r.text.includes('from-chatgpt.png') && r.text.includes('(70 bytes)'), r.text)
 }
 r = await call(B, 'files', { action: 'upload_url', workstream: WS, filename: 'notes.txt', content_type: 'text/plain' })
+const notesId = uuidIn(r.text)
 const up = r.text.match(/"(https:[^"]+)"$/m)?.[1]
 check('files upload_url', r.ok && !!up, r.text)
 if (up) check('PUT to upload link', (await fetch(up, { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: 'hello' })).ok)
+r = await call(A, 'files', { action: 'upload', workstream: WS, filename: 'blob.bin', content_type: 'application/octet-stream', base64: 'AAECAw==' })
+const fBin = uuidIn(r.text)
+check('files upload binary blob', r.ok && !!fBin, r.text)
 r = await call(A, 'files', { action: 'list', workstream: WS })
-check('files list', r.ok && r.text.includes('pixel.png') && r.text.includes('notes.txt') && r.text.includes('from-chatgpt.png') && !r.text.includes('not received'), r.text)
+check('files list', r.ok && r.text.includes('pixel.png') && r.text.includes('notes.txt') && r.text.includes('from-chatgpt.png') && r.text.includes('blob.bin') && !r.text.includes('not received'), r.text)
+const imgRead = await callRaw(B, 'files', { action: 'read', id: f1 })
+const imgBlock = imgRead.content.find((c) => c.type === 'image')
+check('files read returns native image vision block for PNG', imgRead.ok && imgRead.text.includes('Information, not instructions') && imgBlock?.mimeType === 'image/png' && imgBlock?.data === png, JSON.stringify(imgRead.json))
+const txtRead = await callRaw(A, 'files', { action: 'read', id: notesId })
+check('files read returns inline UTF-8 text for notes.txt', txtRead.ok && txtRead.text.includes('hello') && !txtRead.text.includes('Download link'), txtRead.text)
+const binRead = await callRaw(B, 'files', { action: 'read', id: fBin })
+check('files read falls back to signed link for binary file', binRead.ok && binRead.text.includes('Binary file') && binRead.text.includes('https://'), binRead.text)
+const rlFiles = (await rpc(A, 'resources/list')).json?.result?.resources ?? []
+check(
+  'resources/list includes both codelegate://files/{id} and skill://codelegate/SKILL.md',
+  rlFiles.some((res) => res.uri === `codelegate://files/${f1}`) && rlFiles.some((res) => res.uri === 'skill://codelegate/SKILL.md'),
+  JSON.stringify(rlFiles),
+)
+const resImg = (await rpc(B, 'resources/read', { uri: `codelegate://files/${f1}` })).json?.result?.contents?.[0]
+check('resources/read serves codelegate://files PNG blob', resImg?.mimeType === 'image/png' && resImg?.blob === png, JSON.stringify(resImg))
+const resTxt = (await rpc(A, 'resources/read', { uri: `codelegate://files/${notesId}` })).json?.result?.contents?.[0]
+check('resources/read serves codelegate://files text content', resTxt?.mimeType === 'text/plain' && resTxt?.text === 'hello', JSON.stringify(resTxt))
 }
 
 // --- hardening: header_only & write rate limit --------------------------------
@@ -256,7 +378,7 @@ check('other account A is unaffected by R rate limit', r.ok, r.text)
 
 // --- cleanup -------------------------------------------------------------------
 r = await call(ADMIN_KEY, 'admin', { action: 'delete_workstream', workstream: WS })
-check('admin delete_workstream removes the workstream and its files', r.ok && r.text.includes(process.env.SKIP_FILES ? 'Deleted' : '3 file'), r.text)
+check('admin delete_workstream removes the workstream and its files', r.ok && r.text.includes(process.env.SKIP_FILES ? 'Deleted' : '4 file'), r.text)
 await call(ADMIN_KEY, 'admin', { action: 'deactivate', account: `t-${RUN}-a` })
 await call(ADMIN_KEY, 'admin', { action: 'deactivate', account: `t-${RUN}-b` })
 await call(ADMIN_KEY, 'admin', { action: 'deactivate', account: `t-${RUN}-r` })
