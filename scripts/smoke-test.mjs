@@ -32,6 +32,26 @@ async function call(key, name, args = {}) {
   const res = r.json?.result
   return { ok: r.status === 200 && !!res && !res.isError, text: res?.content?.map((c) => c.text).join('\n') ?? JSON.stringify(r.json) }
 }
+async function rpcBearer(key, method, params = {}) {
+  const res = await fetch(BASE, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': '2025-06-18',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+  })
+  const raw = await res.text()
+  const body = raw.startsWith('{') ? raw : raw.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).pop()
+  return { status: res.status, json: body ? JSON.parse(body) : null }
+}
+async function callBearer(key, name, args = {}) {
+  const r = await rpcBearer(key, 'tools/call', { name, arguments: args })
+  const res = r.json?.result
+  return { ok: r.status === 200 && !!res && !res.isError, text: res?.content?.map((c) => c.text).join('\n') ?? JSON.stringify(r.json) }
+}
 function check(label, cond, detail = '') {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}${!cond && detail ? `\n      ${detail.slice(0, 500)}` : ''}`)
   if (!cond) failures++
@@ -93,6 +113,10 @@ const hook = (n) => (BASE.startsWith('https:') ? `${BASE}/not-a-key-${n}` : `htt
 await call(ADMIN_KEY, 'admin', { action: 'set_wake', account: `t-${RUN}-b`, bot: 'Master', url: hook(1), key: 'k1', default: true })
 r = await call(ADMIN_KEY, 'admin', { action: 'set_wake', account: `t-${RUN}-b`, bot: 'Project bot', url: hook(2), key: 'k2' })
 check('admin set_wake', r.ok, r.text)
+for (const badHook of ['https://169.254.169.254/hook', 'https://localhost/hook', 'https://example.com:8443/hook']) {
+  r = await call(ADMIN_KEY, 'admin', { action: 'set_wake', account: `t-${RUN}-b`, bot: 'Master', url: badHook, key: 'k1' })
+  check(`admin set_wake rejects unsafe webhook URL (${badHook})`, !r.ok && r.text.includes('Invalid webhook URL'), r.text)
+}
 
 // --- context -----------------------------------------------------------------
 r = await call(A, 'status')
@@ -108,6 +132,14 @@ r = await call(A, 'save', { workstream: WS, kind: 'summary', text: 'Testing code
 check('save summary', r.ok, r.text)
 r = await call(B, 'brief', { workstream: WS })
 check('brief shows summary, entry and author label', r.ok && r.text.includes('Testing codelegate') && r.text.includes('/ test chat'), r.text)
+r = await call(A, 'save', { workstream: WS, kind: 'summary', text: 'Overwritten summary for history test.' })
+check('overwrite summary succeeds', r.ok, r.text)
+r = await call(ADMIN_KEY, 'admin', { action: 'summary_history', workstream: WS })
+check('admin summary_history records overwritten summary', r.ok && r.text.includes('Testing codelegate end to end.'), r.text)
+r = await call(ADMIN_KEY, 'admin', { action: 'restore_summary', workstream: WS })
+check('admin restore_summary succeeds', r.ok && r.text.includes('Restored'), r.text)
+r = await call(B, 'brief', { workstream: WS })
+check('brief shows restored summary', r.ok && r.text.includes('Testing codelegate end to end.'), r.text)
 r = await call(B, 'search', { query: 'postgres search' })
 check('search', r.ok && r.text.includes('Postgres'), r.text)
 const longText = 'Long entry for the full-text read test. ' + 'x'.repeat(500) + ' END-OF-LONG-ENTRY'
@@ -194,11 +226,40 @@ r = await call(A, 'files', { action: 'list', workstream: WS })
 check('files list', r.ok && r.text.includes('pixel.png') && r.text.includes('notes.txt') && r.text.includes('from-chatgpt.png') && !r.text.includes('not received'), r.text)
 }
 
+// --- hardening: header_only & write rate limit --------------------------------
+r = await call(ADMIN_KEY, 'admin', { action: 'add_agent', account: `t-${RUN}-r`, agent: `codex${RUN}`, label: 'smoke', header_only: true })
+const R = keyIn(r.text)
+check('header_only add_agent returns Bearer instructions', r.ok && !!R && r.text.includes('Authorization: Bearer'), r.text)
+check('header_only rejects URL-path key with 401', (await rpc(R, 'tools/list')).status === 401)
+const rtl = await rpcBearer(R, 'tools/list')
+check('header_only accepts Authorization: Bearer key', rtl.status === 200 && rtl.json?.result?.tools?.length === 7, JSON.stringify(rtl))
+r = await call(ADMIN_KEY, 'admin', { action: 'set_header_only', account: `t-${RUN}-r`, header_only: false })
+check('admin set_header_only can disable restriction', r.ok && (await rpc(R, 'tools/list')).status === 200, r.text)
+r = await call(ADMIN_KEY, 'admin', { action: 'set_header_only', account: `t-${RUN}-r`, header_only: true })
+check('admin set_header_only can re-enable restriction', r.ok && (await rpc(R, 'tools/list')).status === 401, r.text)
+
+let first60Ok = true
+for (let batch = 0; batch < 6; batch++) {
+  const batchRes = await Promise.all(
+    Array.from({ length: 10 }, (_, j) => callBearer(R, 'save', { workstream: WS, kind: 'fact', text: `rate test ${batch * 10 + j}` })),
+  )
+  if (batchRes.some((res) => !res.ok)) {
+    first60Ok = false
+    break
+  }
+}
+check('first 60 writes within 60s succeed for account R', first60Ok)
+r = await callBearer(R, 'save', { workstream: WS, kind: 'fact', text: 'rate test overflow' })
+check('61st write within 60s hits per-account rate limit', !r.ok && r.text.includes('Rate limit exceeded'), r.text)
+r = await call(A, 'save', { workstream: WS, kind: 'fact', text: 'other account unaffected by R rate limit' })
+check('other account A is unaffected by R rate limit', r.ok, r.text)
+
 // --- cleanup -------------------------------------------------------------------
 r = await call(ADMIN_KEY, 'admin', { action: 'delete_workstream', workstream: WS })
 check('admin delete_workstream removes the workstream and its files', r.ok && r.text.includes(process.env.SKIP_FILES ? 'Deleted' : '3 file'), r.text)
 await call(ADMIN_KEY, 'admin', { action: 'deactivate', account: `t-${RUN}-a` })
 await call(ADMIN_KEY, 'admin', { action: 'deactivate', account: `t-${RUN}-b` })
+await call(ADMIN_KEY, 'admin', { action: 'deactivate', account: `t-${RUN}-r` })
 
 console.log(`\nTool definitions for an agent: ~${toolTokens} tokens`)
 console.log(failures ? `${failures} FAILED` : 'ALL PASSED')

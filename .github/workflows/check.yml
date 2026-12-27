@@ -12,9 +12,9 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      - name: Type-check the server
+      - name: Type-check the server (frozen lockfile)
         working-directory: supabase/functions/codelegate
-        run: deno check index.ts
+        run: deno check --frozen index.ts
       - name: Run security unit tests
         run: deno run --allow-env scripts/security-test.mjs
       - name: Skills copied into the server are up to date

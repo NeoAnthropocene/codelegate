@@ -315,3 +315,56 @@ export function sanitizeContentType(raw: string | undefined): string | undefined
   const media = raw.split(';')[0].trim().toLowerCase()
   return MIME_TYPE_RE.test(media) ? media : undefined
 }
+
+export async function validateWebhookUrl(
+  rawUrl: string,
+  opts?: {
+    resolveDns?: (host: string) => Promise<string[] | null>
+  },
+): Promise<URL> {
+  let url: URL
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new Error('invalid webhook URL')
+  }
+  if (url.protocol !== 'https:') throw new Error('webhook URL must use https')
+  if (url.username || url.password) throw new Error('webhook URL must not contain credentials')
+  if (url.port !== '' && url.port !== '443') throw new Error('webhook URL must use default HTTPS port 443')
+
+  const host = url.hostname.toLowerCase().replace(/\.$/, '')
+  if (!host || isLocalHostname(host) || isIpLiteral(host)) {
+    throw new Error('private, local, or IP-literal webhook hosts are not allowed')
+  }
+
+  const ips = await (opts?.resolveDns ?? defaultResolveDns)(host)
+  if (ips && ips.some((ip) => isPrivateOrReservedIp(ip))) {
+    throw new Error(`webhook host "${host}" resolved to a private or reserved IP address`)
+  }
+  return url
+}
+
+export async function postVerifiedWebhook(
+  rawUrl: string,
+  bearerKey: string,
+  payload: unknown,
+  opts?: {
+    timeoutMs?: number
+    fetchFn?: typeof fetch
+    resolveDns?: (host: string) => Promise<string[] | null>
+  },
+): Promise<{ ok: boolean; status: number }> {
+  const url = await validateWebhookUrl(rawUrl, opts)
+  const res = await (opts?.fetchFn ?? fetch)(url.toString(), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bearerKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(opts?.timeoutMs ?? 8000),
+  })
+  await res.body?.cancel().catch(() => {})
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`HTTP ${res.status} (redirect blocked)`)
+  }
+  return { ok: res.ok, status: res.status }
+}
