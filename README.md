@@ -123,14 +123,14 @@ Run one command at a time (`-y` avoids interactive `npx` prompts; `--use-api` de
 ```bash
 git checkout hardened
 npx -y supabase@latest login
-npx -y supabase@latest functions deploy codelegate --project-ref <PROJECT_REF> --no-verify-jwt --use-api
+npx -y supabase@latest functions deploy codelegate --remote=<PROJECT_REF> --no-verify-jwt --use-api
 ```
 
 - **Pinned lockfile (`deno.lock`):** all 5 direct dependencies in `supabase/functions/codelegate/deno.json` are exact-pinned and `supabase/functions/codelegate/deno.lock` locks the full transitive dependency tree (`deno check --frozen index.ts` in CI). Use `--use-api` when deploying so remote bundling uses the exact lockfile cleanly.
 - **Optional rate limits & file-download allowlist:** writes default to 60/min and uploads to 20/min per account (`CODELEGATE_WRITE_RPM`, `CODELEGATE_UPLOAD_RPM`), and `files` `download_url` allows `*.oaiusercontent.com` and `<PROJECT_REF>.supabase.co`. Override or extend as needed:
 
   ```bash
-  npx -y supabase@latest secrets set --project-ref <PROJECT_REF> CODELEGATE_FILE_HOSTS="cdn.example.com,*.trusted.example"
+  npx -y supabase@latest secrets set --remote=<PROJECT_REF> CODELEGATE_FILE_HOSTS="cdn.example.com,*.trusted.example"
   ```
 
 - **Verify:**
